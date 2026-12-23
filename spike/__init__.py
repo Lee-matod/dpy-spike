@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev
-~~~
+spike
+~~~~~
 
 Debugging and testing extension for discord.py.
 
@@ -19,16 +19,16 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from discord.ext import commands
 
-from dev.plugins import *
-from dev.root import *
+from spike.plugins import *
+from spike.root import *
 
 if TYPE_CHECKING:
-    from dev.types import Bot
+    from spike.types import Bot
 
 
-__all__ = ("Component", "Dev", "Plugin", "UnhookedComponent", "component")
+__all__ = ("Component", "Spike", "Plugin", "UnhookedComponent", "component")
 
-__title__ = "dev"
+__title__ = "spike"
 __author__ = "Lee"
 __license__ = "MIT"
 __copyright__ = "Copyright 2022-present Lee (Lee-matod)"
@@ -58,11 +58,11 @@ def __create_extension() -> type[commands.Cog]:
             module, lambda obj: inspect.isclass(obj) and issubclass(obj, Plugin) and not obj.__name__.startswith("_")
         ):
             plugins.append(cls)
-    return type("Dev", tuple(plugins), {"__doc__": "Extension that aids with bot development."})
+    return type("Spike", tuple(plugins), {"__doc__": "Extension that aids with bot development."})
 
 
-Dev = __create_extension()
+Spike = __create_extension()
 
 
 async def setup(bot: Bot) -> None:
-    await bot.add_cog(Dev(bot))
+    await bot.add_cog(Spike(bot))

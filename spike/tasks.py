@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.tasks
-~~~~~~~~~
+spike.tasks
+~~~~~~~~~~~
 
 Interfaces and controls for managed asynchronous tasks.
 
@@ -19,10 +19,10 @@ import discord
 from discord import ui
 from discord.ext import commands
 
-from dev.paginators import PaginatorInterface
+from spike.paginators import PaginatorInterface
 
 if TYPE_CHECKING:
-    from dev.types import Interaction
+    from spike.types import Interaction
 
 __all__ = ("Task", "TaskInterface")
 

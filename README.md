@@ -1,4 +1,4 @@
-# dev
+# spike
 
 A debugging and testing extension for discord.py.
 
@@ -15,13 +15,13 @@ operating system you use.
 **Windows**
 
 ```shell
-py -3 -m pip install -U git+https://github.com/Lee-matod/dev
+py -3 -m pip install -U git+https://github.com/Lee-matod/dpy-spike
 ```
 
 **MacOS/Linux**
 
 ```shell
-python3 -m pip install -U git+https://github.com/Lee-matod/dev
+python3 -m pip install -U git+https://github.com/Lee-matod/dpy-spike
 ```
 
 ## setup
@@ -33,7 +33,7 @@ bot = commands.Bot(command_prefix=..., intents=...)
 
 @bot.event
 async def setup_hook() -> None:
-    await bot.load_extension("dev")
+    await bot.load_extension("spike")
 
 bot.run("[token]")
 ```
@@ -46,7 +46,7 @@ from discord.ext import commands
 
 class Bot(commands.Bot):
     async def setup_hook(self) -> None:
-        await self.load_extension("dev")
+        await self.load_extension("spike")
 
 bot = Bot(...)
 bot.run("[token]")

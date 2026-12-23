@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.paginators
-~~~~~~~~~~~~~~
+spike.paginators
+~~~~~~~~~~~~~~~~
 
 Build and control paginated objects.
 
@@ -20,10 +20,10 @@ import discord
 from discord import ui
 from discord.ext import commands
 
-from dev.utils import OwnedView
+from spike.utils import OwnedView
 
 if TYPE_CHECKING:
-    from dev.types import Coro, Interaction
+    from spike.types import Coro, Interaction
 
 
 __all__ = ("PaginatorInterface", "StreamedPaginator", "WrappedPaginator")

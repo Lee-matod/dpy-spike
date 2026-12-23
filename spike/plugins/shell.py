@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.plugins.shell
-~~~~~~~~~~~~~~~~~
+spike.plugins.shell
+~~~~~~~~~~~~~~~~~~~
 
 Run shell commands.
 
@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, ClassVar
 
 import discord
 
-from dev import root
-from dev.interpreters import Process
-from dev.paginators import StreamedPaginator
-from dev.tasks import TaskInterface
+from spike import root
+from spike.interpreters import Process
+from spike.paginators import StreamedPaginator
+from spike.tasks import TaskInterface
 
 if TYPE_CHECKING:
-    from dev.types import Context, Interaction
+    from spike.types import Context, Interaction
 
 
 class ProcessTaskInterface(TaskInterface):
@@ -53,7 +53,7 @@ class ShellPlugin(root.Plugin):
 
     SESSION_MARKERS: ClassVar[tuple[str, ...]] = SHELL_ALIASES
 
-    @root.component("shell", parent="dev", aliases=("sh", *SHELL_ALIASES))
+    @root.component("shell", parent="spike", aliases=("sh", *SHELL_ALIASES))
     async def root_shell(self, ctx: Context, *, script: str):
         """Run a shell script. Invoke by the shell alias for an interactive session.
 

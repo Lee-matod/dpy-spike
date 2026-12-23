@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.plugins.invoke
-~~~~~~~~~~~~~~~~~~
+spike.plugins.invoke
+~~~~~~~~~~~~~~~~~~~~
 
 Inspect and execute alterable commands.
 
@@ -20,14 +20,14 @@ from typing import TYPE_CHECKING, Any
 import discord
 from discord.ext import commands
 
-from dev import root
-from dev.handlers import ExceptionProfiler
-from dev.utils import codeblock_wrapper, dummy_ctx, exception_emoji, format_exception
+from spike import root
+from spike.handlers import ExceptionProfiler
+from spike.utils import codeblock_wrapper, dummy_ctx, exception_emoji, format_exception
 
 if TYPE_CHECKING:
     from discord.utils import MaybeAwaitableFunc
 
-    from dev.types import Context
+    from spike.types import Context
 
 DISCORD_ENTITIES = (
     discord.abc.GuildChannel
@@ -108,7 +108,7 @@ class EntityConverter(commands.IDConverter[DISCORD_ENTITIES]):
 class InvokePlugin(root.Plugin):
     """Invoke commands with custom context or inspect their execution."""
 
-    @root.component("execute", parent="dev", aliases=("exec", "execute!", "exec!"))
+    @root.component("execute", parent="spike", aliases=("exec", "execute!", "exec!"))
     async def root_execute(self, ctx: Context, attrs: commands.Greedy[EntityConverter], *, parse: str):
         """Invoke a command with optional author, channel, and role overrides.
 
@@ -145,7 +145,7 @@ class InvokePlugin(root.Plugin):
         else:
             await context.command.invoke(context)
 
-    @root.component("debug", parent="dev", aliases=("dbg",))
+    @root.component("debug", parent="spike", aliases=("dbg",))
     async def root_debug(self, ctx: Context, *, parse: str):
         """Run a command, report its execution time, and captured exceptions.
 

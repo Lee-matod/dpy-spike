@@ -26,7 +26,7 @@ import re
 
 from setuptools import setup
 
-with open("dev/__init__.py") as fp:
+with open("spike/__init__.py") as fp:
     version = re.search(r"__version__ = \"(\d+\.\d+\.\d(a|b|rc)?)\"", fp.read())
     if version is None:
         raise RuntimeError("version is not set")

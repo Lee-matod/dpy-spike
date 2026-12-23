@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.handlers
-~~~~~~~~~~~~
+spike.handlers
+~~~~~~~~~~~~~~
 
 Dispatch, filter, and profile command output.
 
@@ -21,14 +21,14 @@ from typing import TYPE_CHECKING, Any, Callable, Final, Literal, TextIO, Unpack
 from discord import utils
 from discord.ext import commands
 
-from dev.utils import clean_code, codeblock_wrapper
+from spike.utils import clean_code, codeblock_wrapper
 
 if TYPE_CHECKING:
     from types import FrameType, TracebackType
 
     from typing_extensions import Self
 
-    from dev.types import Context, Coro
+    from spike.types import Context, Coro
 
     type ExceptionArguments = tuple[type[Exception] | None, Exception | None, TracebackType | None]
     type TraceFunction = Callable[

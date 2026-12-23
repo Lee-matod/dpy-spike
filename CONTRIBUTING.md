@@ -6,7 +6,7 @@ It is best if you could follow these sets of guidelines when contributing to thi
 
 ## Asking questions
 
-For now, our [issue tracker](https://github.com/Lee-matod/dev/issues) is the best place where you can ask questions regarding this extension.
+For now, our [issue tracker](https://github.com/Lee-matod/dpy-spike/issues) is the best place where you can ask questions regarding this extension.
 
 ## Bug reports
 

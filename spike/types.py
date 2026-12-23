@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.types
-~~~~~~~~~
+spike.types
+~~~~~~~~~~~
 
 Shared types for the extension.
 

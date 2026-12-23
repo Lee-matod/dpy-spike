@@ -16,7 +16,7 @@
       };
       python = pkgs.python312;
 
-      versionFile = builtins.readFile ./dev/__init__.py;
+      versionFile = builtins.readFile ./spike/__init__.py;
       version = builtins.head (
         builtins.match
           ".*__version__ = \"([^\"]+)\".*"

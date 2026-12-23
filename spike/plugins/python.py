@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.plugins.python
-~~~~~~~~~~~~~~~~~~
+spike.plugins.python
+~~~~~~~~~~~~~~~~~~~~
 
 Execute Python code.
 
@@ -18,15 +18,15 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import discord
 
-from dev import root
-from dev.handlers import ExceptionProfiler, FilteredStream, LiveDispatcher
-from dev.interpreters import PythonExecutor
-from dev.paginators import PaginatorInterface, StreamedPaginator, WrappedPaginator
-from dev.tasks import TaskInterface
-from dev.utils import clean_code, exception_emoji
+from spike import root
+from spike.handlers import ExceptionProfiler, FilteredStream, LiveDispatcher
+from spike.interpreters import PythonExecutor
+from spike.paginators import PaginatorInterface, StreamedPaginator, WrappedPaginator
+from spike.tasks import TaskInterface
+from spike.utils import clean_code, exception_emoji
 
 if TYPE_CHECKING:
-    from dev.types import Bot, Context
+    from spike.types import Bot, Context
 
 
 class PaginatedStream(FilteredStream):
@@ -66,7 +66,7 @@ class PythonPlugin(root.Plugin):
         super().__init__(bot)
         self.last_value: Any = None
 
-    @root.component("python", parent="dev", aliases=("py",))
+    @root.component("python", parent="spike", aliases=("py",))
     async def root_python(self, ctx: Context, *, code: str | None = None):
         """Evaluate Python code or attached `.py` files.
 

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.utils
-~~~~~~~~~
+spike.utils
+~~~~~~~~~~~
 
 Shared helpers for formatting and responses.
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from discord.types.gateway import MessageUpdateEvent
     from discord.utils import MaybeAwaitableFunc
 
-    from dev.types import Context, Interaction, MessageableSendArgs, MessageableSendKwargs
+    from spike.types import Context, Interaction, MessageableSendArgs, MessageableSendKwargs
 
 
 __all__ = (

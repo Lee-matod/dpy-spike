@@ -6,15 +6,15 @@ This PR addresses issue <!-- Issue ID goes here --> <!-- Remove line if the PR w
 ### Checklist
 <!-- Add an 'x' in between the brackets to mark it -->
 - [ ] This PR fixes an issue or a bug.
-- [ ] This PR changes an aspect of the dev cog/extension.
+- [ ] This PR changes an aspect of the cog/extension.
   - [ ] A new command has been added.
   - [ ] An already existing command has been modified.
   - [ ] An already existing command has been removed.
-- [ ] This PR changes an aspect of the dev API/module.
+- [ ] This PR changes an aspect of the API/module.
   - [ ] A new feature has been added.
   - [ ] An already existing feature has been modified.
-    - [ ] The internals of this feature have been modified (e.g; code logic).
-    - [ ] The externals of this feature have been modified (e.g; parameters, return type, docs).
+    - [ ] The internals of this feature have been modified (e.g. code logic).
+    - [ ] The externals of this feature have been modified (e.g. parameters, return type, docs).
   - [ ] An already existing feature has been removed.
 
 

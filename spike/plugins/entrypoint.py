@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.plugins.entrypoint
-~~~~~~~~~~~~~~~~~~~~~~
+spike.plugins.entrypoint
+~~~~~~~~~~~~~~~~~~~~~~~~
 
 Root command of the extension.
 
@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import discord
 from discord.ext import commands
 
-from dev import root
+from spike import root
 
 try:
     import psutil  # type: ignore
@@ -30,7 +30,7 @@ except ImportError:
     psutil = None
 
 if TYPE_CHECKING:
-    from dev.types import Bot, Context
+    from spike.types import Bot, Context
 
 
 def _as_readable(percent: float, bytes_size: int) -> str:
@@ -48,7 +48,7 @@ class RootPlugin(root.Plugin):
         super().__init__(bot)
         self.load_time: int = int(time.time())
 
-    @root.component("dev", ignore_extra=False, invoke_without_command=True)
+    @root.component("spike", aliases=("spk",), ignore_extra=False, invoke_without_command=True)
     async def root_(self, ctx: Context):
         """Display extension, runtime, process, and bot status."""
         version = sys.version.replace("\n", "")
@@ -60,13 +60,13 @@ class RootPlugin(root.Plugin):
             discord_version = discord.__version__
 
         try:
-            dev_version = import_meta.version("dev")
+            spike_version = import_meta.version("dpy-spike")
         except import_meta.PackageNotFoundError:
-            import dev
+            import spike
 
-            dev_version = dev.__version__
+            spike_version = spike.__version__
 
-        brief = [f"dev {dev_version} was loaded {load_time} with a total of {len(self.bot.commands)} command(s).", ""]
+        brief = [f"spike {spike_version} was loaded {load_time} with a total of {len(self.bot.commands)} command(s).", ""]
         if psutil is not None:
             process = psutil.Process()
             with process.oneshot():

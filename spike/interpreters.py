@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.interpreters
-~~~~~~~~~~~~~~~~
+spike.interpreters
+~~~~~~~~~~~~~~~~~~
 
 Execute Python code and manage shell processes.
 
@@ -25,13 +25,13 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Callable, 
 
 import discord
 
-from dev.tasks import Task
+from spike.tasks import Task
 
 if TYPE_CHECKING:
     from discord.utils import MaybeAwaitableFunc
     from typing_extensions import Self
 
-    from dev.types import Coro
+    from spike.types import Coro
 
 try:
     import psutil  # type: ignore
@@ -48,7 +48,7 @@ async def {0}({1}):
     import discord
     from discord.ext import commands
 
-    import dev
+    import spike
 """
 
 WINDOWS = sys.platform == "win32"

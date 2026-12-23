@@ -3,7 +3,7 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dev"
+name = "spike"
 description = "Discord.py extension for bot development."
 requires-python = ">=3.12"
 readme = { file = "README.md", content-type = "text/markdown" }
@@ -13,12 +13,12 @@ dynamic = ["dependencies", "version"]
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.txt"] }
-version = { attr = "dev.__version__" }
+version = { attr = "spike.__version__" }
 
 [tool.setuptools]
 packages = [
-    "dev",
-    "dev.plugins",
+    "spike",
+    "spike.plugins",
 ]
 include-package-data = true
 
@@ -36,8 +36,8 @@ reportUnnecessaryTypeIgnoreComment = "warning"
 reportUnusedImport = "error"
 
 include = [
-    "dev",
-    "dev/plugins",
+    "spike",
+    "spike/plugins",
 ]
 exclude = ["**/__pycache__"]
 

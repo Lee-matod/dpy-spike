@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.root
-~~~~~~~~
+spike.root
+~~~~~~~~~~
 
 Register plugins and component commands.
 
@@ -20,14 +20,14 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Concatenate, Un
 import discord
 from discord.ext import commands
 
-from dev.utils import send
+from spike.utils import send
 
 if TYPE_CHECKING:
     from typing import cast
 
     from discord.ext.commands.core import _GroupDecoratorKwargs
 
-    from dev.types import Bot, Context, Coro
+    from spike.types import Bot, Context, Coro
 
     type ComponentCommand[CogT: Plugin] = commands.Command[CogT, ..., Any]
 

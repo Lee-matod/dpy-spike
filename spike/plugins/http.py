@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.plugins.http
-~~~~~~~~~~~~~~~~
+spike.plugins.http
+~~~~~~~~~~~~~~~~~~
 
 Make HTTP requests and display responses.
 
@@ -20,17 +20,17 @@ from typing import TYPE_CHECKING, Any, Literal
 import aiohttp
 import discord
 
-from dev import root
-from dev.paginators import PaginatorInterface, WrappedPaginator
+from spike import root
+from spike.paginators import PaginatorInterface, WrappedPaginator
 
 if TYPE_CHECKING:
-    from dev.types import Context
+    from spike.types import Context
 
 
 class HttpPlugin(root.Plugin):
     """Send HTTP requests and display their responses."""
 
-    @root.component("http", parent="dev", aliases=("curl",))
+    @root.component("http", parent="spike", aliases=("curl",))
     async def root_http(
         self, ctx: Context, method: Literal["get", "post"] | None, url: str, *, body: str | None = None
     ):

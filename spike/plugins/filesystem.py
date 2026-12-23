@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-dev.plugins.filesystem
-~~~~~~~~~~~~~~~~~~~~~~
+spike.plugins.filesystem
+~~~~~~~~~~~~~~~~~~~~~~~~
 
 Manage local files and directories.
 
@@ -20,13 +20,13 @@ from typing import TYPE_CHECKING
 import discord
 from discord.ext import commands
 
-from dev import root
-from dev.handlers import CodeblockConverter
-from dev.paginators import PaginatorInterface, WrappedPaginator
-from dev.utils import PromptView
+from spike import root
+from spike.handlers import CodeblockConverter
+from spike.paginators import PaginatorInterface, WrappedPaginator
+from spike.utils import PromptView
 
 if TYPE_CHECKING:
-    from dev.types import Context, Interaction
+    from spike.types import Context, Interaction
 
 HOME = pathlib.Path.home()
 CWD = pathlib.Path.cwd()
@@ -38,7 +38,7 @@ TEN_MEGABYTES = 10_000_000
 class FilesystemPlugin(root.Plugin):
     """Browse and manage local files and directories."""
 
-    @root.component("filesystem", parent="dev", aliases=("fs", "filesys"), invoke_without_command=True)
+    @root.component("filesystem", parent="spike", aliases=("fs", "filesys"), invoke_without_command=True)
     async def root_filesystem(self, ctx: Context, *, path: pathlib.Path = CWD):
         """List a directory or send a file up to 10 MB. Relative paths use the current directory.
 
@@ -80,7 +80,7 @@ class FilesystemPlugin(root.Plugin):
         interface = PaginatorInterface(paginator, owner=ctx.author, delete_message=True)
         await interface.send_to(ctx, keep_up=True)
 
-    @root.component("mkdir", parent="dev filesystem")
+    @root.component("mkdir", parent="spike filesystem")
     async def root_filesystem_mkdir(self, ctx: Context, *, path: pathlib.Path):
         """Create a directory and upload any attached files into it.
 
@@ -111,7 +111,7 @@ class FilesystemPlugin(root.Plugin):
             f" and uploaded {successful} attachments to it" if successful is not None else ""
         ) + "."
 
-    @root.component("touch", parent="dev filesystem")
+    @root.component("touch", parent="spike filesystem")
     async def root_filesystem_touch(self, ctx: Context, *, filetype: CodeblockConverter | None = None):
         """Create a file from a name and optional code block, or upload attachments to a directory.
 
@@ -156,7 +156,7 @@ class FilesystemPlugin(root.Plugin):
         yield discord.PartialEmoji.from_str("\N{BALLOT BOX WITH CHECK}")
         yield f"Created file `{self._prettify_path(path)}`."
 
-    @root.component("move", parent="dev filesystem", aliases=("mv",))
+    @root.component("move", parent="spike filesystem", aliases=("mv",))
     async def root_filesystem_move(self, ctx: Context, src: pathlib.Path, dest: pathlib.Path):
         """Move a file or directory into another directory.
 
@@ -184,7 +184,7 @@ class FilesystemPlugin(root.Plugin):
         await ctx.message.add_reaction("\N{BALLOT BOX WITH CHECK}")
         return f"`{self._prettify_path(src)}` is now located at `{self._prettify_path(dest)}`."
 
-    @root.component("rename", parent="dev filesystem")
+    @root.component("rename", parent="spike filesystem")
     async def root_filesystem_rename(self, ctx: Context, old: pathlib.Path, newname: str):
         """Rename a file or directory.
 
@@ -210,7 +210,7 @@ class FilesystemPlugin(root.Plugin):
         await ctx.message.add_reaction(discord.PartialEmoji.from_str("\N{BALLOT BOX WITH CHECK}"))
         return f"Renamed `{self._prettify_path(old)}` to `{self._prettify_path(dest)}`."
 
-    @root.component("remove", parent="dev filesystem", aliases=("rm", "rmdir"))
+    @root.component("remove", parent="spike filesystem", aliases=("rm", "rmdir"))
     async def root_filesystem_remove(self, ctx: Context, *, path: pathlib.Path):
         """Delete a file or directory.
 
