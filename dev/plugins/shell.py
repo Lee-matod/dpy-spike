@@ -4,255 +4,97 @@
 dev.plugins.shell
 ~~~~~~~~~~~~~~~~~
 
-Shell interpreter commands.
+Run shell commands.
 
 :copyright: Copyright 2022-present Lee (Lee-matod)
 :license: MIT, see LICENSE for more details.
 """
+
 from __future__ import annotations
 
-import asyncio
-import pathlib
-import re
-import shutil
-import tempfile
-from typing import TYPE_CHECKING, Dict, List
+import sys
+from typing import TYPE_CHECKING, ClassVar
 
 import discord
-from discord.ext import commands
 
 from dev import root
-from dev.converters import MessageCodeblock, codeblock_converter
-from dev.interpreters import ShellSession
-from dev.types import Annotated
-from dev.utils.functs import send
-from dev.utils.utils import clean_code, codeblock_wrapper
+from dev.interpreters import Process
+from dev.paginators import StreamedPaginator
+from dev.tasks import TaskInterface
 
 if TYPE_CHECKING:
-    from dev import types
-
-try:
-    import black  # type: ignore
-except ModuleNotFoundError:
-    _HASBLACK = False  # type: ignore
-else:
-    _HASBLACK = True
-
-BLACK_ARGS = (
-    re.compile(r"(-l|--line-length) ([0-9]+)"),
-    re.compile(r"(-t|--target-version) (" + r"|".join(f"py3{vernum}" for vernum in range(3, 12)) + r")"),
-)
-BLACK_BOOLEANS = (
-    "--pyi",
-    "--skip-source-first-line",
-    "-x",
-    "--skip-string-normalization",
-    "-S",
-    "--skip-magic-trailing-comma",
-    "--preview",
-    "--check",
-    "--diff",
-    "--color",
-    "--fast",
-    "--quiet",
-    "-q",
-    "--verbose",
-    "-v",
-)
-
-PYRIGHT_PYPROJ = re.compile(r"^#[ ]*pyproject:[ ]*([a-zA-Z]+)=(.+)$", re.MULTILINE)
-PYRIGHT_ARGS = (
-    re.compile(r"(--level) (error|warning)"),
-    re.compile(r"(--pythonplatform) (Darwin|Linux|Windows)"),
-    re.compile(r"(--pythonversion) (" + "|".join(rf"3\.{v}" for v in range(3, 12)) + ")"),
-)
-PYRIGHT_BOOLEANS = ("--dependencies", "--lib", "--output-json", "--skipunannotated", "--stats", "--warnings")
+    from dev.types import Context, Interaction
 
 
-class RootShell(root.Plugin):
-    """Shell interpreter commands"""
+class ProcessTaskInterface(TaskInterface):
+    if TYPE_CHECKING:
+        task: Process  # type: ignore
 
-    def __init__(self, bot: types.Bot) -> None:
-        super().__init__(bot)
-        self.active_shell_sessions: Dict[int, ShellSession] = {}
+    def __init__(self, task: Process, *, owner: int) -> None:
+        super().__init__(task, StreamedPaginator("```" + Process.hljs), owner=owner)
 
-    @root.command("shell", parent="dev", aliases=["sh", "cmd", "bash", "ps"])
-    async def root_shell(self, ctx: commands.Context[types.Bot], *, script: Annotated[str, clean_code]):
-        """Invoke and evaluate shell commands.
+    async def on_submit(self, interaction: Interaction, value: str) -> None:
+        self.paginator.add_line(Process.ps1 + value, empty=True)
+        await super().on_submit(interaction, value)
 
-        After initiating a new session, reply to the message containing the terminal output to send
-        a new command to the console.
-        Type `exit` to quit the session.
+    async def on_close(self) -> None:
+        code = await self.task.wait_until_complete()
+        self.paginator.add_line(f"\nReturn code: {code}", empty=True)
+        return await super().on_close()
+
+
+class ShellPlugin(root.Plugin):
+    """Run shell commands and interactive sessions."""
+
+    if sys.platform == "win32":
+        SHELL_ALIASES: ClassVar[tuple[str, ...]] = ("cmd", "ps")
+    else:
+        SHELL_ALIASES: ClassVar[tuple[str, ...]] = (Process.hljs,)
+
+    SESSION_MARKERS: ClassVar[tuple[str, ...]] = SHELL_ALIASES
+
+    @root.component("shell", parent="dev", aliases=("sh", *SHELL_ALIASES))
+    async def root_shell(self, ctx: Context, *, script: str):
+        """Run a shell script. Invoke by the shell alias for an interactive session.
+
+        Reply to the output message to send input to an interactive session.
 
         Parameters
         ----------
         script: :class:`str`
-            The initial shell script to execute.
+            The script to execute.
         """
-        if ctx.author.id in self.active_shell_sessions:
-            session = self.active_shell_sessions[ctx.author.id]
-            session.terminated = True
-        shell = ShellSession()
-        self.active_shell_sessions[ctx.author.id] = shell
+        if ctx.invoked_with in ShellPlugin.SESSION_MARKERS:
+            proc = await Process.create_session(loop=self.bot.loop)
+            await proc.write(script)
+        else:
+            proc = await Process.invoke((script,), loop=self.bot.loop)
+
+        interface = ProcessTaskInterface(proc, owner=ctx.author.id)
+        interface.paginator.add_line(Process.ps1 + script, empty=True)
+        await interface.send_to(ctx)
+
+        reply_task = self.bot.loop.create_task(self._reply_watchdog(ctx, interface))
         try:
-            with shell(script) as process:
-                await process.run_until_complete(ctx)
-
-            def check(msg: discord.Message) -> bool:
-                return (
-                    msg.reference is not None
-                    and process.message is not None
-                    and msg.reference.message_id == process.message.id
-                    and msg.author == ctx.author
-                    and msg.channel == ctx.channel
-                )
-
-            while not shell.terminated and not process.is_alive:
-                try:
-                    message: discord.Message = await self.bot.wait_for(
-                        "message", check=check, timeout=30
-                    )
-                except asyncio.TimeoutError:
-                    return await send(
-                        ctx,
-                        shell.set_exit_message(f"Return code: `{process.close_code}`"),
-                        forced_pagination=False,
-                        paginator=shell.paginator,
-                    )
-                if shell.terminated:  # Early check to prevent errors
-                    return await send(
-                        ctx,
-                        shell.set_exit_message(f"Return code: `{process.close_code}`"),
-                        forced_pagination=False,
-                        paginator=shell.paginator,
-                    )
-                with shell(message.content) as process:
-                    await process.run_until_complete(ctx)
-                await asyncio.sleep(0)
-            await send(
-                ctx,
-                shell.set_exit_message(f"Return code: `{process.close_code}`"),
-                forced_pagination=False,
-                paginator=shell.paginator,
-            )
+            async for line in proc:
+                if self.bot.http.token:
+                    line = line.replace(self.bot.http.token, "[token]")
+                await interface.add_line(line)
         finally:
-            try:
-                del self.active_shell_sessions[ctx.author.id]
-            except KeyError:
-                pass
+            await proc.cancel(kill_after=1)
+            reply_task.cancel()
 
-    if shutil.which("pyright"):
+    async def _reply_watchdog(self, ctx: Context, interface: ProcessTaskInterface, /) -> None:
+        def check(msg: discord.Message) -> bool:
+            return (
+                msg.reference is not None
+                and interface.message is not None
+                and msg.reference.message_id == interface.message.id
+                and msg.author == ctx.author
+            )
 
-        @root.command("pyright", parent="dev", require_var_positional=True)
-        async def root_pyright(
-            self, ctx: commands.Context[types.Bot], *, code: Annotated[MessageCodeblock, codeblock_converter]
-        ):
-            """Run Pyright with the provided code.
-
-            Arguments that are before the codeblock will be forwarded to Pyright's executable options.
-
-            Adjust a temporary `pyproject.toml` file to your liking by using comments
-            (e.g. `# pyproject: typeCheckingMode="strict"`, `# pyproject: pythonVersion="3.9"`).
-
-            Invokes the system shell. This feature is only available if the pyright executable is detected.
-
-            Parameters
-            ----------
-            code: :class:`MessageCodeblock`
-                Pyright arguments and code to type check.
-            """
-            cmd_args = code.content
-            script = code.codeblock
-            if script is None:
-                return await send(ctx, "Malformed arguments were given.")
-
-            enabled_options: List[str] = [opt for opt in PYRIGHT_BOOLEANS if opt in cmd_args.split()]
-
-            for compiled in PYRIGHT_ARGS:
-                match = compiled.search(cmd_args)
-                if match:
-                    enabled_options.append(f"{match.group(1)} {match.group(2)}")
-
-            with tempfile.TemporaryDirectory() as directory:
-                path = pathlib.Path(directory)
-                main_tmp = path / "main.py"
-                pyproject = path / "pyproject.toml"
-                main_tmp.touch()
-                pyproject.touch()
-
-                with main_tmp.open("w") as fp:
-                    fp.write(
-                        "\n".join(
-                            (
-                                "from typing import *  # type: ignore",
-                                "from typing_extensions import *  # type: ignore",
-                                script,
-                            )
-                        )
-                    )
-
-                with pyproject.open("w") as fp:
-                    pyproject_options = "\n".join(f"{name}={value}" for name, value in PYRIGHT_PYPROJ.findall(script))
-                    fp.write(f"[tool.pyright]\n{pyproject_options}")
-
-                full = f"cd {directory} && pyright main.py"
-                if enabled_options:
-                    full = f"cd {directory} && pyright {' '.join(enabled_options)} main.py"
-
-                session = ShellSession()
-                with session(full) as proc:
-                    output = await proc.run_until_complete()
-                    if output is not None:
-                        output = "\n".join(output.split("\n")[13:])  # ignore verbose stuff
-                        await send(ctx, codeblock_wrapper(output, "py"))
-
-    if shutil.which("black") and not _HASBLACK:
-
-        @root.command("black", parent="dev", require_var_positional=True)
-        async def root_black(
-            self, ctx: commands.Context[types.Bot], *, code: Annotated[MessageCodeblock, codeblock_converter]
-        ):
-            """Format a piece of code using the uncompromising black formatter.
-
-            Arguments that are before the codeblock will be forwarded to black's executable options.
-
-            Invokes the system shell. This feature is only available if the black executable is detected.
-
-            Parameters
-            ----------
-            code: :class:`MessageCodeblock`
-                Black arguments and code to format.
-            """
-            cmd_args = code.content
-            script = code.codeblock
-            if script is None:
-                return await send(ctx, "Malformed arguments were given.")
-
-            enabled_options: List[str] = [opt for opt in BLACK_BOOLEANS if opt in cmd_args.split()]
-
-            for compiled in BLACK_ARGS:
-                match = compiled.search(cmd_args)
-                if match:
-                    enabled_options.append(f"{match.group(1)} {match.group(2)}")
-
-            with tempfile.TemporaryDirectory() as directory:
-                path = pathlib.Path(directory)
-                main_tmp = path / "main.py"
-                main_tmp.touch()
-                with main_tmp.open("w") as fp:
-                    fp.write(script)
-                full = f"cd {directory} && black main.py"
-                if enabled_options:
-                    full = f"cd {directory} && black {' '.join(enabled_options)} main.py"
-
-                session = ShellSession()
-                with session(full) as proc:
-                    output = await proc.run_until_complete()
-                    if output is not None:
-                        await send(ctx, codeblock_wrapper(output, session.highlight), forced=True)
-
-                with main_tmp.open() as fp:
-                    new_file = fp.read()
-                    if new_file == script:
-                        return
-                await send(ctx, codeblock_wrapper(new_file, "py"), forced=True)
+        proc = interface.task
+        while proc.is_alive():
+            message: discord.Message = await self.bot.wait_for("message", check=check)
+            await proc.write(message.content)
+            await interface.add_line(Process.ps1 + message.content, empty=True)

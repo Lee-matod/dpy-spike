@@ -1,2 +1,1 @@
-discord.py>=2.0
-psutil>=5.9.0
+discordpy>=2.7.0

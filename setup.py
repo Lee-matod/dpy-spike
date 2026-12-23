@@ -21,12 +21,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 """
+
 import re
 
 from setuptools import setup
 
-with open("dev/__init__.py") as file:
-    version = re.search(r"__version__ = \"(\d+\.\d+\.\d(a|b|rc)?)\"", file.read())
+with open("dev/__init__.py") as fp:
+    version = re.search(r"__version__ = \"(\d+\.\d+\.\d(a|b|rc)?)\"", fp.read())
     if version is None:
         raise RuntimeError("version is not set")
     version = version.group(1)
@@ -42,49 +43,11 @@ if version.endswith(("a", "b", "rc")):
             ["git", "rev-parse", "--short", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
         ).communicate()
         if count:
-            version += count.decode("utf-8").strip()
+            version += count.decode().strip()
         if commit:
-            version += f"+g{commit.decode('utf-8')}".strip()
+            version += f"+g{commit.decode()}".strip()
     except Exception:
         pass
 
-with open("requirements.txt") as file:
-    requirements = file.readlines()
 
-with open("README.md", "r") as file:
-    readme = file.read()
-
-extras_require = {"test": ["pytest", "pytest-asyncio"]}
-packages = ["dev", "dev.components", "dev.plugins", "dev.utils"]
-
-setup(
-    name="dev",
-    author="Lee-matod",
-    url="https://github.com/Lee-matod/dev",
-    version=version,
-    packages=packages,
-    license="MIT",
-    description="A debugging, testing and editing cog for discord.py",
-    long_description=readme,
-    long_description_content_type="text/markdown",
-    include_package_data=True,
-    install_requires=requirements,
-    python_requires=">=3.8.0",
-    extras_require={"test": ["pytest", "pytest-asyncio"]},
-    classifiers=[
-        "Intended Audience :: Developers",
-        "License :: OSI Approved :: MIT License",
-        "Natural Language :: English",
-        "Operating System :: OS Independent",
-        "Programming Language :: Python :: 3.8",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
-        "Topic :: Communications :: Chat",
-        "Topic :: Internet",
-        "Topic :: Software Development",
-        "Topic :: Software Development :: Debuggers",
-        "Topic :: Software Development :: Testing",
-        "Topic :: Utilities",
-        "Typing :: Typed",
-    ],
-)
+setup(version=version)

@@ -4,61 +4,35 @@
 dev
 ~~~
 
-A simple debugging, editing and testing extension for discord.py version 2.0.
+Debugging and testing extension for discord.py.
 
 :copyright: Copyright 2022-present Lee (Lee-matod)
 :license: MIT, see LICENSE for more details.
 """
-from typing import Literal, NamedTuple
+
+from __future__ import annotations
+
+import importlib
+import inspect
+import pathlib
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from discord.ext import commands
 
-from dev.components import *
-from dev.converters import *
-from dev.handlers import *
-from dev.interpreters import *
-from dev.pagination import *
 from dev.plugins import *
-from dev.scope import *
-from dev.types import *
-from dev.utils.baseclass import *
-from dev.utils.functs import *
-from dev.utils.startup import *
-from dev.utils.utils import *
+from dev.root import *
 
-__all__ = (
-    "AuthoredMixin",
-    "Dev",
-    "ExceptionHandler",
-    "Execute",
-    "GlobalTextChannelConverter",
-    "MessageCodeblock",
-    "ModalSender",
-    "Process",
-    "Prompt",
-    "Scope",
-    "Settings",
-    "ShellSession",
-    "TimedInfo",
-    "clean_code",
-    "codeblock_converter",
-    "codeblock_wrapper",
-    "escape",
-    "format_exception",
-    "interaction_response",
-    "plural",
-    "replace_vars",
-    "send",
-    "setup_logging",
-    "str_bool",
-    "str_ints",
-)
+if TYPE_CHECKING:
+    from dev.types import Bot
+
+
+__all__ = ("Component", "Dev", "Plugin", "UnhookedComponent", "component")
 
 __title__ = "dev"
 __author__ = "Lee"
 __license__ = "MIT"
 __copyright__ = "Copyright 2022-present Lee (Lee-matod)"
-__version__ = "2.1.0a"
+__version__ = "3.0.0a"
 
 
 class VersionInfo(NamedTuple):
@@ -69,21 +43,26 @@ class VersionInfo(NamedTuple):
     serial: int
 
 
-version_info = VersionInfo(major=2, minor=1, micro=0, releaselevel="alpha", serial=0)
+version_info = VersionInfo(major=3, minor=0, micro=0, releaselevel="alpha", serial=0)
 
 
-async def setup(bot: commands.Bot) -> None:
-    _log = setup_logging()
+def __create_extension() -> type[commands.Cog]:
+    root = pathlib.Path(__file__).parent
+    plugins_dir = root / "plugins"
+    plugins: list[type[commands.Cog]] = []
+    for pkg in plugins_dir.iterdir():
+        if pkg.suffix != ".py":
+            continue
+        module = importlib.import_module(".".join((root.stem, "plugins", pkg.stem)))
+        for _, cls in inspect.getmembers(
+            module, lambda obj: inspect.isclass(obj) and issubclass(obj, Plugin) and not obj.__name__.startswith("_")
+        ):
+            plugins.append(cls)
+    return type("Dev", tuple(plugins), {"__doc__": "Extension that aids with bot development."})
+
+
+Dev = __create_extension()
+
+
+async def setup(bot: Bot) -> None:
     await bot.add_cog(Dev(bot))
-    if Settings.OWNERS:
-        owners = ", ".join(map(str, Settings.OWNERS))
-    elif bot.owner_id:
-        owners = str(bot.owner_id)
-    elif bot.owner_ids:
-        owners = ", ".join(map(str, bot.owner_ids))
-    else:
-        owners = "None"
-    _log.info("cog has been successfully loaded. Owner(s): %s", owners)
-
-
-del Literal, NamedTuple, commands

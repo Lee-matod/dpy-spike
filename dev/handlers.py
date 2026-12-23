@@ -4,266 +4,278 @@
 dev.handlers
 ~~~~~~~~~~~~
 
-Handlers and evaluators used within the dev extension.
+Dispatch, filter, and profile command output.
 
 :copyright: Copyright 2022-present Lee (Lee-matod)
 :license: MIT, see LICENSE for more details.
 """
+
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import io
 import sys
-import time
-from types import TracebackType
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    ClassVar,
-    Dict,
-    Generic,
-    List,
-    Literal,
-    Optional,
-    TextIO,
-    Tuple,
-    Type,
-    TypeVar,
-    Union,
-    final,
-    overload,
-)
+from typing import TYPE_CHECKING, Any, Callable, Final, Literal, TextIO, Unpack
 
-import discord
+from discord import utils
 from discord.ext import commands
 
-from dev.scope import Scope, Settings
+from dev.utils import clean_code, codeblock_wrapper
 
 if TYPE_CHECKING:
+    from types import FrameType, TracebackType
+
     from typing_extensions import Self
 
-    from dev.types import Coro
+    from dev.types import Context, Coro
 
-__all__ = ("ExceptionHandler", "RelativeStandard", "TimedInfo", "replace_vars")
+    type ExceptionArguments = tuple[type[Exception] | None, Exception | None, TracebackType | None]
+    type TraceFunction = Callable[
+        [FrameType, Literal["call", "line", "return", "exception", "opcode"], Any], TraceFunction
+    ]
 
-T = TypeVar("T")
-DebugT = TypeVar("DebugT", bound=bool)
+__all__ = ("CodeblockConverter", "ExceptionProfiler", "FilteredStream", "LiveDispatcher")
 
 
-class RelativeStandard(io.StringIO):
+class LiveDispatcher[T]:
+    """Dispatch queued items to an asynchronous receiver.
+
+    Parameters
+    ----------
+    receiver: Callable[[T], Coroutine[Any, Any, Any]]
+        The asynchronous callable that receives submitted items.
+    loop: Optional[:class:`asyncio.AbstractEventLoop`]
+        Event loop used to run the dispatcher.
+    """
+
+    _STOP: Final[object] = object()
+
+    def __init__(self, receiver: Callable[[T], Coro[Any]], *, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        self.loop: asyncio.AbstractEventLoop = loop or asyncio.get_event_loop()
+        self._receiver: Callable[[T], Any] = receiver
+        self._task: asyncio.Task[None] | None = None
+        self._stream: asyncio.Queue[T] = asyncio.Queue()
+
+    async def __aenter__(self) -> Self:
+        if self._task is not None:
+            self._task.cancel()
+        self._task = self.loop.create_task(self._watchdog())
+        return self
+
+    async def __aexit__(self, *_: Any) -> bool:
+        if self._task is not None:
+            self._stream.put_nowait(self._STOP)  # type: ignore
+            await self._task
+        self._task = None
+        return False
+
+    def wait(self) -> Coro[None]:
+        """Wait until every submitted item has been processed.
+
+        Returns
+        -------
+        Coroutine[None]
+            A coroutine that completes after the queue is drained.
+        """
+        return self._stream.join()
+
+    def submit(self, item: T, /) -> None:
+        """Queue an item for delivery.
+
+        Parameters
+        ----------
+        item: T
+            The item to submit.
+        """
+        self._stream.put_nowait(item)
+
+    async def _watchdog(self) -> None:
+        while True:
+            try:
+                item = await self._stream.get()
+                if item is self._STOP:
+                    return
+                await self._receiver(item)
+            finally:
+                self._stream.task_done()
+
+
+class FilteredStream(io.StringIO):
+    """Filter stack output before writing it to an in-memory stream.
+
+    Parameters
+    ----------
+    origin: Optional[TextIO]
+        Fallback stream for frames that do not match the filters.
+    callback: Optional[Callable[[str], Any]]
+        Optional callback invoked for matching output.
+    **stack_filters: :class:`typing.Any`
+        Keyword filters applied to the caller stack.
+    """
+
     def __init__(
-        self,
-        origin: TextIO = sys.__stdout__,
-        callback: Optional[Callable[[str], Any]] = None,
-        *,
-        initial_value: Optional[str] = None,
-        newline: Optional[str] = None,
-        filename: Optional[str] = None,
-    ):
-        super().__init__(initial_value, newline)
-        self.origin: TextIO = origin
-        self.callback: Optional[Callable[[str], Any]] = callback
-        self.filename: Optional[str] = filename
+        self, origin: TextIO | None, callback: Callable[[str], Any] | None = None, /, **stack_filters: Any
+    ) -> None:
+        super().__init__()
+        self.origin = origin
+        self.callback = callback
+        self._filters: dict[str, Any] = stack_filters
 
-    def write(self, __s: str) -> int:
-        stack: Optional[inspect.FrameInfo] = discord.utils.get(inspect.stack(), filename=self.filename)
+    def write(self, s: str) -> int:
+        """Write text when its call frame matches the configured filters.
+
+        Parameters
+        ----------
+        s: :class:`str`
+            The text to write.
+
+        Returns
+        -------
+        :class:`int`
+            The number of characters written to this stream.
+        """
+        stack = utils.get(inspect.stack(), **self._filters)
         if stack:
-            if self.callback is not None:
-                self.callback(__s)
-            return super().write(__s)
-        self.origin.write(__s)
+            if self.callback:
+                self.callback(s)
+            return super().write(s)
+        if self.origin:
+            self.origin.write(s)
         return 0
 
 
-class TimedInfo:
-    """Helper class that deals with timing processes."""
+class ExceptionProfiler:
+    """Capture exceptions raised during a context manager block.
 
-    def __init__(self, *, timeout: Optional[float] = None) -> None:
-        self.timeout: Optional[float] = timeout
-        self.start: Optional[float] = None
-        self.end: Optional[float] = None
+    Parameters
+    ----------
+    include: Optional[list[:class:`str`]]
+        Source filenames to include in exception tracing.
+    """
 
-    def __repr__(self) -> str:
-        return f"<{type(self).__name__} start={self.start} end={self.end} timeout={self.timeout}>"
-
-    def __int__(self) -> int:
-        return int(self.duration)
-
-    def __float__(self) -> float:
-        return self.duration
-
-    def __str__(self) -> str:
-        mins, secs = divmod(self.duration, 60)
-        hrs, mins = divmod(mins, 60)
-        return f"{int(hrs) or '00'}:{int(mins) or '00'}:{secs:.3}"
+    def __init__(self, include: list[str] | None = None) -> None:
+        self._include: list[str] | None = include
+        self.exception: tuple[Unpack[ExceptionArguments]] | None = None
+        self.exceptions: list[tuple[Unpack[ExceptionArguments]]] = []
 
     def __enter__(self) -> Self:
-        self.start = time.perf_counter()
+        self.exception = None
+        self.exceptions.clear()
+        if self._include is not None and self.is_profiler_available():
+            sys.settrace(self._tracer)
         return self
 
-    def __exit__(self, *_: Any) -> None:
-        self.end = time.perf_counter()
-
-    @property
-    def duration(self) -> float:
-        if self.start is None:
-            raise ValueError("Start time has not been set")
-        elif self.end is None:
-            raise ValueError("End time has not been set")
-        return self.end - self.start
-
-    async def wait_for(self, coro: Coro[T], /) -> Optional[T]:
-        """Wait for the timeout to end. If timeout is reached and :attr:`end` is not set, invoke the
-        provided coroutine.
-
-        This function should be called as a task.
-        """
-        timeout = self.timeout
-        if timeout is None:
-            raise ValueError("Timeout cannot be None")
-        await asyncio.sleep(timeout)
-        if self.end is None:
-            return await coro
-
-
-@final
-class ExceptionHandler(Generic[DebugT]):
-    """Handle any exceptions in an async context manager.
-    If any exceptions are raised during the process' lifetime, the bot will try to add reactions depending on the
-    exception value.
-
-    💢 - Syntax errors (EOFError, IndentationError).
-    ⏰ - Timeout errors (asyncio.TimeoutError, TimeoutError).
-    ❓ - Reference errors (ImportError, NameError).
-    ❗ - Runtime errors (IndexError, KeyError, TypeError, ValueError).
-    ⁉ - Arithmatic errors (ZeroDivisionError, FloatingPointError).
-    ‼ - Any other errors that don't fall under any of the previous categories.
-
-    Parameters
-    ----------
-    message: :class:`discord.Message`
-        The message that the reactions will be added to.
-    on_error: Optional[Callable[[Type[:class:`Exception`], :class:`Exception`, :class:`TracebackType`], Any]]
-        An optional function that will receive any raised exceptions inside the context manager.
-        This function *can* be a coroutine.
-    debug: :class:`bool`
-        Whether to save a traceback if an exception is raised.
-        Defaults to `False`.
-    """
-
-    _exceptions: ClassVar[Dict[discord.Message, List[Tuple[Type[Exception], Exception, TracebackType]]]] = {}
-
-    def __init__(
-        self,
-        message: discord.Message,
-        /,
-        on_error: Optional[Callable[[Type[Exception], Exception, TracebackType], Any]] = None,
-        debug: DebugT = False,
-    ) -> None:
-        self.message: discord.Message = message
-        self.on_error: Optional[Callable[[Type[Exception], Exception, TracebackType], Any]] = on_error
-        self.debug: DebugT = debug
-        cls = type(self)
-        if debug and cls._exceptions.get(message) is None:
-            cls._exceptions[message] = []
-
-    @overload
-    async def __aenter__(
-        self: ExceptionHandler[Literal[True]],
-    ) -> List[Tuple[Type[Exception], Exception, TracebackType]]:
-        ...
-
-    @overload
-    async def __aenter__(self: ExceptionHandler[Literal[False]]) -> ExceptionHandler[Literal[False]]:
-        ...
-
-    async def __aenter__(  # type: ignore
-        self: ExceptionHandler[DebugT],
-    ) -> Union[List[Tuple[Type[Exception], Exception, TracebackType]], ExceptionHandler[DebugT]]:
-        if self.debug:
-            try:
-                tracebacks = type(self)._exceptions[self.message]
-            except KeyError:
-                return []
-            return tracebacks
-        return self
-
-    async def __aexit__(
-        self, exc_type: Optional[Type[Exception]], exc_val: Optional[Exception], exc_tb: Optional[TracebackType]
-    ) -> bool:
-        if exc_val is None:
-            try:
-                await self.message.add_reaction("\N{BALLOT BOX WITH CHECK}")
-            except discord.NotFound:
-                pass
+    def __exit__(self, *args: Unpack[ExceptionArguments]) -> bool:
+        sys.settrace(None)
+        etype, exc, tb = args
+        if exc is None:
             return False
 
-        with contextlib.suppress(discord.NotFound):
-            if isinstance(exc_val, (EOFError, SyntaxError)):
-                await self.message.add_reaction("\N{ANGER SYMBOL}")
-            elif isinstance(exc_val, (TimeoutError, asyncio.TimeoutError)):
-                await self.message.add_reaction("\N{ALARM CLOCK}")
-            elif isinstance(exc_val, (AssertionError, ImportError, NameError)):
-                await self.message.add_reaction("\N{BLACK QUESTION MARK ORNAMENT}")
-            elif isinstance(
-                exc_val,
-                (
-                    AttributeError,
-                    IndexError,
-                    KeyError,
-                    TypeError,
-                    UnicodeError,
-                    ValueError,
-                    commands.CommandInvokeError,
-                ),
-            ):
-                if isinstance(exc_val, commands.CommandInvokeError):
-                    exc_val = getattr(exc_val, "original", exc_val)
-                    if TYPE_CHECKING:
-                        assert exc_val is not None
-                    exc_tb = exc_val.__traceback__
-                await self.message.add_reaction("\N{HEAVY EXCLAMATION MARK SYMBOL}")
-            elif isinstance(exc_val, ArithmeticError):
-                await self.message.add_reaction("\N{EXCLAMATION QUESTION MARK}")
-            else:  # error doesn't fall under any other category
-                await self.message.add_reaction("\N{DOUBLE EXCLAMATION MARK}")
+        if isinstance(exc, commands.CommandInvokeError):
+            exc = getattr(exc, "original", exc)
+            if exc is not None:
+                tb = exc.__traceback__
 
-        if TYPE_CHECKING:
-            assert exc_type is not None
-            assert exc_val is not None
-            assert exc_tb is not None
-
-        if self.on_error is not None:
-            if inspect.iscoroutinefunction(self.on_error):
-                await self.on_error(exc_type, exc_val, exc_tb)
-            else:
-                self.on_error(exc_type, exc_val, exc_tb)
-
-        if self.message in type(self)._exceptions:
-            type(self)._exceptions[self.message].append((exc_type, exc_val, exc_tb))
-            if self.debug:
-                del type(self)._exceptions[self.message]
+        self.exception = etype, exc, tb
         return True
 
+    def is_profiler_available(self) -> bool:
+        """Check whether Python exception tracing is available.
 
-def replace_vars(string: str, scope: Scope) -> str:
-    """Replaces any instance of virtual variables with their respective values and returns the parsed string.
+        Returns
+        -------
+        :class:`bool`
+            ``True`` when no existing trace function is active.
+        """
+        return not sys.gettrace()
+
+    def _tracer(
+        self, frame: FrameType, event: Literal["call", "line", "return", "exception", "opcode"], arg: ExceptionArguments
+    ) -> TraceFunction:
+        if self._include is None:
+            return self._tracer
+        if event != "exception":
+            return self._tracer
+        etype, exc, tb = arg
+        if etype in (StopIteration, StopAsyncIteration):  # ignore generators
+            return self._tracer
+        filename = frame.f_code.co_filename
+        if filename not in self._include:
+            return self._tracer
+        self.exceptions.append((etype, exc, tb))
+        return self._tracer
+
+
+class CodeblockConverter(commands.Converter["CodeblockConverter"]):
+    """Parse text containing an optional Markdown code block.
 
     Parameters
     ----------
-    string: :class:`str`
-        The string that should get converted.
-    scope: :class:`Scope`
-        The scope that will be used when dealing with variables.
-
-    Returns
-    -------
-    :class:`str`
-        The converted string with the values of the virtual variables.
+    extra: Optional[:class:`str`]
+        Text preceding the code block.
+    lang: Optional[:class:`str`]
+        Explicit code block language.
+    codeblock: Optional[:class:`str`]
+        The code block contents.
     """
-    for key, value in scope.items():
-        string = string.replace(Settings.VIRTUAL_VARS % key, value)
-    return string
+
+    def __init__(self, extra: str | None = None, lang: str | None = None, codeblock: str | None = None) -> None:
+        self.extra: str | None = extra
+        self.lang: str | None = lang
+        self.codeblock: str | None = codeblock
+
+    def __str__(self) -> str:
+        return self.render()
+
+    def render(self) -> str:
+        """Render the converter as Markdown.
+
+        Returns
+        -------
+        :class:`str`
+            The rendered text and code block.
+        """
+        fmt = ""
+        if self.extra:
+            fmt += self.extra + " "
+
+        if self.codeblock:
+            lang = self.lang or ""
+            fmt += codeblock_wrapper(self.codeblock, lang)
+        return fmt
+
+    async def convert(self, ctx: Context, argument: str) -> CodeblockConverter:
+        """Convert command input into a code block representation.
+
+        Parameters
+        ----------
+        ctx: :class:`~discord.ext.commands.Context`
+            The invocation context.
+        argument: :class:`str`
+            The text to convert.
+
+        Returns
+        -------
+        :class:`CodeblockConverter`
+            The parsed representation.
+        """
+        codeblock = None
+        total = len(argument)
+
+        for idx, char in enumerate(argument):
+            # we don't have enough space for a codeblock, so just return the extra stuff
+            if idx + 6 > total:
+                return CodeblockConverter(argument)
+            if "".join((char, argument[idx + 1], argument[idx + 2])) == "```":
+                codeblock = idx
+                break
+
+        if codeblock is None:
+            return CodeblockConverter(argument)
+
+        extra = argument[:codeblock]
+        full_codeblock = argument[codeblock:]
+        lang = full_codeblock.split("\n")[0].strip("`")
+
+        return CodeblockConverter(extra, lang, clean_code(full_codeblock))

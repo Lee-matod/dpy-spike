@@ -4,130 +4,107 @@
 dev.plugins.http
 ~~~~~~~~~~~~~~~~
 
-HTTP requests and response evaluator.
+Make HTTP requests and display responses.
 
 :copyright: Copyright 2022-present Lee (Lee-matod)
 :license: MIT, see LICENSE for more details.
 """
+
 from __future__ import annotations
 
 import io
 import json
-from typing import TYPE_CHECKING, Dict, Literal, Optional
+import mimetypes
+from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
 import discord
 
 from dev import root
-from dev.handlers import replace_vars
-from dev.scope import Settings
-from dev.utils.functs import flag_parser, send
-from dev.utils.utils import responses
+from dev.paginators import PaginatorInterface, WrappedPaginator
 
 if TYPE_CHECKING:
-    from discord.ext import commands
-
-    from dev import types
-
-CONTENT_TYPES: Dict[str, str] = {
-    "application/zip": "zip",
-    "application/xml": "xml",
-    "application/json": "json",
-    "application/ogg": "ogg",
-    "application/pdf": "pdf",
-    "application/xhtml+xml": "xhtml",
-    "application/javascript": "js",
-    "image/gif": "gif",
-    "image/jpeg": "jpeg",
-    "image/png": "png",
-    "text/css": "css",
-    "text/csv": "csv",
-    "text/html": "html",
-    "text/javascript": "js",
-    "text/xml": "xml",
-    "video/mp4": "mp4",
-    "video/webm": "webm",
-}
+    from dev.types import Context
 
 
-class RootHTTP(root.Plugin):
-    """HTTP request commands"""
+class HttpPlugin(root.Plugin):
+    """Send HTTP requests and display their responses."""
 
-    @root.group("http", parent="dev", virtual_vars=True)
+    @root.component("http", parent="dev", aliases=("curl",))
     async def root_http(
-        self,
-        ctx: commands.Context[types.Bot],
-        url: str,
-        mode: Literal["json", "read", "status"],
-        allow_redirects: bool = False,
-        *,
-        options: Optional[str] = None,
+        self, ctx: Context, method: Literal["get", "post"] | None, url: str, *, body: str | None = None
     ):
-        """Send an HTTP GET request to a given URL.
+        """Send a GET or POST request.
 
-        `mode` can be either *json*, which tries to convert the response to JSON;
-        *read*, which sends the raw response; or *status*, which returns the status code of the URL.
+        Uses the body or attachments as request data.
 
         Parameters
         ----------
+        method: Literal["get", "post"]
+            The HTTP method. Defaults to GET.
         url: :class:`str`
             The URL to send the request to.
-        mode: Literal["json", "read", "status"]
-            What should be done with the request.
-        allow_redirects: :class:`bool`
-            Whether to allow redirects when sending a request to the URL. Defaults to `False`.
-        options: Optional[:class:`str`]
-            Additional arguments that will be forwarded to the request. Format should be valid JSON.
+        body: :class:`str`
+            Optional request data, parsed as JSON when valid.
         """
-        #  Perhaps '>' is a needed literal in a parameter, so we shouldn't remove it
-        #  if not necessary
-        if url.startswith("<") and url.endswith(">"):
+        method = method or "get"
+        while url.startswith("<") and url.endswith(">"):
             url = url[1:-1]
-        try:
-            kwargs = flag_parser(replace_vars(options or "", self.scope), Settings.FLAG_DELIMITER.strip())
-        except json.JSONDecodeError as exc:
-            return await send(ctx, f"Parsing options failed. {exc}")
+
+        kwargs: dict[str, Any] = {}
+
+        for attachment in ctx.message.attachments:
+            try:
+                fd = (await attachment.read()).decode()
+            except (discord.HTTPException, discord.NotFound, UnicodeDecodeError) as exc:
+                await ctx.send(f"Unable to read attachment `{attachment.filename}`: {exc}")
+                continue
+            if attachment.filename.endswith(".json"):
+                kwargs["json"] = fd
+            else:
+                kwargs["data"] = fd
+
+        if body is not None:
+            try:
+                kwargs["json"] = json.loads(body)
+            except json.JSONDecodeError:
+                kwargs["data"] = body
+
         async with aiohttp.ClientSession() as session:
             try:
-                request = await session.get(replace_vars(url, self.scope), allow_redirects=allow_redirects, **kwargs)
-            except aiohttp.InvalidURL:
-                return await send(ctx, "Invalid URL link.")
-            except aiohttp.ClientConnectorError:
-                return await send(ctx, "Cannot connect to host. Name or service not known.")
-            if mode == "status":
-                status = str(request.status)
-                status_type = responses[status[0]]
-                colors = {
-                    "1": discord.Color.light_grey(),
-                    "2": discord.Color.green(),
-                    "3": discord.Color.gold(),
-                    "4": discord.Color.red(),
-                    "5": discord.Color.dark_red(),
-                }
-                await send(
-                    ctx,
-                    discord.Embed(
-                        title=f"Status {status}",
-                        description=f"{status_type} ‒ {request.reason}".strip(),  # type: ignore
-                        color=colors[status[0]],
-                        url=f"https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{status}",
-                    ),
-                )
-            elif mode == "json":
+                response = await session.request(method, url, **kwargs)
+            except aiohttp.InvalidURL as exc:
+                return f"Invalid URL: {exc}"
+            except aiohttp.ClientConnectionError as exc:
+                return f"Failed to connect the client: {exc}"
+
+            if not response.ok:
+                return self._status_builder(response)
+
+            if response.content_type == "application/json":
                 try:
-                    js = await request.json()
-                except (json.JSONDecodeError, aiohttp.ContentTypeError):
-                    return await send(ctx, "Unable to decode to JSON.")
-                with io.BytesIO() as binary_file:
-                    binary_file.write(json.dumps(js, indent=2).encode("utf-8"))
-                    binary_file.seek(0)
-                    await send(ctx, discord.File(filename="response.json", fp=binary_file))
-            elif mode == "read":
-                data = await request.read()
-                if not data:
-                    return await send(ctx, "Response was empty.")
-                file_ext = CONTENT_TYPES.get(request.content_type, "txt")
-                with io.BytesIO() as binary_file:
-                    binary_file.write(data)
-                    binary_file.seek(0)
-                    await send(ctx, discord.File(filename=f"response.{file_ext}", fp=binary_file))
+                    as_json = await response.json()
+                except json.JSONDecodeError:
+                    return "Received `application/json` content type header, but failed to decode JSON."
+                paginator = WrappedPaginator("```json")
+                lines = json.dumps(as_json, indent=2).splitlines()
+                for line in lines:
+                    paginator.add_line(line)
+                interface = PaginatorInterface(paginator, owner=ctx.author)
+                await interface.send_to(ctx, keep_up=True)
+                return
+
+            extension = mimetypes.guess_extension(response.content_type) or ".txt"
+            try:
+                buffer = await response.read()
+            except Exception as exc:
+                return f"Failed to read response: `{exc}`"
+
+            with io.BytesIO() as fp:
+                fp.write(buffer)
+                fp.seek(0)
+                return self._status_builder(response), discord.File(fp, f"response{extension}")
+
+    def _status_builder(self, response: aiohttp.ClientResponse, /) -> str:
+        docs = f"<https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{response.status}>"
+        return f"Received HTTP response [`{response.status} - {response.reason}`]({docs})."

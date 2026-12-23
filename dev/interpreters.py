@@ -4,11 +4,12 @@
 dev.interpreters
 ~~~~~~~~~~~~~~~~
 
-Shell and Python interpreters.
+Execute Python code and manage shell processes.
 
 :copyright: Copyright 2022-present Lee (Lee-matod)
 :license: MIT, see LICENSE for more details.
 """
+
 from __future__ import annotations
 
 import ast
@@ -17,702 +18,405 @@ import inspect
 import linecache
 import os
 import pathlib
-import queue
-import subprocess
+import signal
 import sys
-import time
-from typing import (
-    IO,
-    TYPE_CHECKING,
-    Any,
-    AsyncGenerator,
-    Callable,
-    Dict,
-    List,
-    Optional,
-    Tuple,
-    TypeVar,
-    Union,
-    overload,
-)
+from asyncio import subprocess
+from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Callable, ClassVar
 
 import discord
 
-from dev.components.views import AuthoredMixin
-from dev.pagination import Paginator
-from dev.utils.functs import interaction_response, send
+from dev.tasks import Task
 
 if TYPE_CHECKING:
-    from discord.ext import commands
-    from typing_extensions import ParamSpec
+    from discord.utils import MaybeAwaitableFunc
+    from typing_extensions import Self
 
-    from dev import types
-    from dev.scope import Scope
     from dev.types import Coro
 
-    P = ParamSpec("P")
+try:
+    import psutil  # type: ignore
+except ImportError:
+    psutil = None
 
-T = TypeVar("T")
-
-__all__ = ("Execute", "Process", "ShellSession")
+__all__ = ("PythonExecutor", "Process")
 
 CODE_TEMPLATE = """
-async def _executor({0}):
+async def {0}({1}):
     import asyncio
 
+    import aiohttp
     import discord
     from discord.ext import commands
 
     import dev
-
-    try:
-        pass
-    finally:
-        _self_variables.update(locals())
-    """
+"""
 
 WINDOWS = sys.platform == "win32"
 POWERSHELL = pathlib.Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").exists() if WINDOWS else False
 SHELL = os.getenv("SHELL") or "/bin/bash"
 
 
-class _InputModal(discord.ui.Modal):
-    input_message: discord.ui.TextInput[_InputModal] = discord.ui.TextInput(label="Standard input")
-
-    def __init__(self, process: Process, /):
-        super().__init__(title="Input")
-        self.process: Process = process
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        self.process.write(self.input_message.value)
-        await interaction.response.edit_message()
-
-
-class _ProcessHandlerButtons(AuthoredMixin):
-    def __init__(self, author: Union[types.User, int], process: Process, /):
-        super().__init__(author)
-        self.session: ShellSession = process._Process__session  # type: ignore
-        self.process: Process = process
-
-    @discord.ui.button(label="Input")
-    async def write_stdin(self, interaction: discord.Interaction, _: discord.ui.Button[_ProcessHandlerButtons]):
-        await interaction.response.send_modal(_InputModal(self.process))
-
-    @discord.ui.button(label="Kill", emoji="\N{NO ENTRY}", style=discord.ButtonStyle.danger)
-    async def sigkill(self, interaction: discord.Interaction, _: discord.ui.Button[_ProcessHandlerButtons]):
-        self.process.subprocess.kill()
-        self.process.subprocess.terminate()
-        self.process.force_kill = True
-        await interaction_response(
-            interaction,
-            discord.InteractionResponseType.message_update,
-            self.session.raw,
-            view=None,
-            paginator=self.session.paginator,
-        )
-
-
-class Process:
-    """A class that wraps a :class:`subprocess.Popen` process
-
-    It is not recommended to instantiate this class. You should instead get an instance through
-    :meth:`ShellSession.__call__`.
-    It is also recommended to use this class as a context manager to ensure proper process killing handling.
+class Process(Task[str]):
+    """A managed shell process with asynchronous input and output.
 
     Parameters
     ----------
-    session: :class:`ShellSession`
-        The current session that this process will be bound to.
-    cwd: :class:`str`
-        The current working directory that this process will be in.
-    cmd: :class:`str`
-        The command that should get executed in a subprocess.
-
-    Attributes
-    ----------
-    close_code: Optional[:class:`int`]
-        The exit code that the process obtains upon it being finished.
-    cmd: :class:`str`
-        The command string that was passed to the constructor of this class.
-    force_kill: :class:`bool`
-        Whether the process should be forcefully terminated.
-    queue: :class:`queue.Queue`
-        The current content's of stdout waiting to be formatted and sent to the interface.
-    subprocess: :class:`subprocess.Popen`
-        The actual subprocess.
+    process: :class:`asyncio.subprocess.Process`
+        Process managed by this wrapper.
+    loop: Optional[:class:`asyncio.AbstractEventLoop`]
+        Event loop used for stream tasks.
     """
 
-    __slots__ = (
-        "__session",
-        "_initial_command",
-        "_message",
-        "close_code",
-        "cmd",
-        "force_kill",
-        "loop",
-        "queue",
-        "stderr_task",
-        "stdout_task",
-        "subprocess",
-    )
+    if POWERSHELL:
+        program: ClassVar[tuple[str, ...]] = ("powershell",)
+        ps1: ClassVar[str] = "PS >"
+        hljs: ClassVar[str] = "ps"
+    elif WINDOWS:
+        program: ClassVar[tuple[str, ...]] = ("cmd", "/c")
+        ps1: ClassVar[str] = "cmd >"
+        hljs: ClassVar[str] = "cmd"
+    else:
+        program: ClassVar[tuple[str, ...]] = (SHELL, "-c")
+        ps1: ClassVar[str] = "$ "
+        hljs: ClassVar[str] = SHELL.split("/")[-1]
 
-    def __init__(self, session: ShellSession, cwd: str, cmd: str, /) -> None:
-        self.__session: ShellSession = session
-        self.cmd: str = cmd
-        self.force_kill: bool = False
-        self.loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
-        self.subprocess: subprocess.Popen[bytes] = subprocess.Popen(
-            session.prefix + (cmd + session.suffix,),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.PIPE,
-            cwd=cwd,
+    def __init__(self, process: subprocess.Process, /, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        self.loop: asyncio.AbstractEventLoop = loop or asyncio.get_event_loop()
+        self._stream: asyncio.Queue[str] = asyncio.Queue()
+
+        self._proc: subprocess.Process = process
+        self.__stopped: bool = False
+
+        self._stdout_task: asyncio.Task[None] | None = self._create_stream_task(
+            self._proc.stdout, lambda bts: self._stream.put(bts.decode())
         )
-        self.queue: queue.Queue[str] = queue.Queue()
-        self.stdout_task: Optional[asyncio.Task[Optional[str]]] = (
-            self.start_reading(
-                self.subprocess.stdout,
-                lambda b: self.queue.put(b.decode("utf-8").replace("``", "`\u200b`").strip("\n")),
-            )
-            if self.subprocess.stdout
-            else None
-        )
-        self.stderr_task: Optional[asyncio.Task[Optional[str]]] = (
-            self.start_reading(
-                self.subprocess.stderr,
-                lambda b: self.queue.put(b.decode("utf-8").replace("``", "`\u200b`").strip("\n")),
-            )
-            if self.subprocess.stderr
-            else None
+        self._stderr_task: asyncio.Task[None] | None = self._create_stream_task(
+            self._proc.stderr, lambda bts: self._stream.put("[stderr] " + bts.decode())
         )
 
-        self._initial_command: bool = False
-        for a in cmd.split(";"):
-            for b in a.split("&&"):
-                if b.strip().startswith("exit"):
-                    self.__session.terminated = True
-                    break
-        self.close_code: Optional[int] = None
-        self._message: Optional[discord.Message] = None
+        self.__getter: asyncio.Task[str] | None = None
 
-    def __repr__(self) -> str:
-        return (
-            f"<Process "
-            f"cmd={self.cmd!r} "
-            f"close_code={self.close_code} "
-            f"force_kill={self.force_kill} "
-            f"session={self.__session!r}>"
-        )
-
-    def __enter__(self) -> Process:
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.subprocess.kill()
-        self.subprocess.terminate()
-        self.close_code = self.subprocess.wait(timeout=0.5)
-        if self.stdout_task is not None:
-            self.stdout_task.cancel()
-        if self.stderr_task is not None:
-            self.stderr_task.cancel()
-
-    def _get_view(self, author: Union[types.User, int]) -> Optional[_ProcessHandlerButtons]:
-        if self.is_alive:
-            return _ProcessHandlerButtons(author, self)
-        return None
-
-    def write(self, message: str) -> Optional[int]:
-        """Write a message to this process' standard input.
-
-        Paramters
-        ---------
-        message: :class:`str`
-            The message that will be sent to stdin.
-
-        Returns
-        -------
-        Optional[int]
-            The amount of characters writte, if writting was successful.
-
-        Raises
-        ------
-        ConnectionError
-            The current process is no longer alive.
-        """
-        if not self.is_alive:
-            raise ConnectionError("Process is no longer alive")
-        stdin = self.subprocess.stdin
-        if stdin is None:
-            return
-        chars = stdin.write(f"{message.strip()}\n".encode("utf-8"))
-        stdin.flush()
-        return chars
-
-    @property
-    def message(self) -> Optional[discord.Message]:
-        """Optional[:class:`discord.Message`]
-        The Discord message that is being used as a terminal, if any.
-        """
-        return self._message
-
-    @overload
-    async def run_until_complete(self, /) -> Optional[str]:
-        ...
-
-    @overload
-    async def run_until_complete(
-        self, context: commands.Context[types.Bot], /
-    ) -> Tuple[discord.Message, Optional[Paginator]]:
-        ...
-
-    async def run_until_complete(self, context: Optional[commands.Context[types.Bot]] = None, /) -> Any:
-        """Continues executing the current subprocess until it has finished or is forcefully terminated.
-
-        Parameters
-        ----------
-        context: Optional[:class:`discord.ext.commands.Context`]
-            The invocation context in which the function should send the output to. If not given, it will return the
-            output as a string when the subprocess is completed.
-
-        Returns
-        -------
-        Tuple[:class:`discord.Message`, Optional[:class:`Paginator`]]
-            If *context* is given, then the message that was sent and paginator are returned. These are the return
-            values from :meth:`send`.
-            Usually, you shouldn't need these objects
-        Optional[:class:`str`]
-            If *context* was not given, then the full output of the subprocess is returned.
-        """
-        stdout = ""
-        while self.is_alive and not self.force_kill:
-            if not self._initial_command:
-                self._initial_command = True
-                if context is None:
-                    stdout = self.__session.add_line(f"{self.__session.interface} {self.cmd.strip()}")
-                else:
-                    message, paginator = await send(  # type: ignore
-                        context,
-                        self.__session.add_line(f"{self.__session.interface} {self.cmd.strip()}"),
-                        self._get_view(context.author),  # type: ignore
-                        paginator=self.__session.paginator,
-                        forced_pagination=False,
-                    )
-                    self._message = message
-                    if paginator is not None:
-                        self.__session.paginator = paginator
-            if self.__session.terminated:
-                if context is None:
-                    return
-                return await send(
-                    context,
-                    self.__session.raw,
-                    view=None,
-                    paginator=self.__session.paginator,  # type: ignore
-                    forced_pagination=False,
-                )
+    async def __aiter__(self) -> AsyncIterator[str]:
+        while self.is_alive() or not self._stream.empty():
+            self.__getter = self.loop.create_task(self._stream.get())
             try:
-                line = await self.in_executor(self.get_next_line)
-            except TimeoutError:
-                if context is None:
-                    return self.__session.set_exit_message("Timed out")
-                return await send(
-                    context,
-                    self.__session.set_exit_message("Timed out"),
-                    forced_pagination=False,
-                    paginator=self.__session.paginator,  # type: ignore
-                    view=None,
-                )
-            except InterruptedError:
-                if context is None:
-                    return self.__session.raw
-                message, paginator = await send(
-                    context,
-                    self.__session.raw,
-                    forced_pagination=False,
-                    paginator=self.__session.paginator,  # type: ignore
-                    view=None,
-                )
-                if paginator is not None:
-                    self.__session.paginator = paginator
-                    return message, paginator
-                return message, paginator
-            if line:
-                if context is None:
-                    stdout = self.__session.add_line(line)
-                    continue
-                message, paginator = await send(
-                    context,
-                    self.__session.add_line(line),
-                    forced_pagination=False,
-                    paginator=self.__session.paginator,  # type: ignore
-                    view=self._get_view(context.author),
-                )
-            else:
-                if context is None:
-                    stdout = self.__session.raw
-                    continue
-                message, paginator = await send(
-                    context,
-                    self.__session.raw,
-                    forced_pagination=False,
-                    paginator=self.__session.paginator,  # type: ignore
-                    view=self._get_view(context.author),
-                )
-            self._message = message
-            if paginator is not None:
-                self.__session.paginator = paginator
-        if context is None:
-            return stdout
+                result = await self.__getter
+            except asyncio.CancelledError:
+                break
+            self._stream.task_done()
+            yield result
+            self.__getter = None
 
-    def start_reading(self, stream: IO[bytes], callback: Callable[[bytes], Any]) -> asyncio.Task[Optional[str]]:
-        return self.loop.create_task(self.in_executor(self.reader, stream, callback))
+    def _create_stream_task(
+        self, reader: asyncio.StreamReader | None, callback: MaybeAwaitableFunc[[bytes], None]
+    ) -> asyncio.Task[None] | None:
+        if reader is None:
+            return None
 
-    async def in_executor(self, func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-        return await self.loop.run_in_executor(None, func, *args)
+        async def _read_lines() -> None:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    return
+                await discord.utils.maybe_coroutine(callback, line)
 
-    def reader(self, stream: IO[bytes], callback: Callable[[bytes], Any]) -> None:
-        for line in iter(stream.readline, b""):
-            self.loop.call_soon_threadsafe(callback, line)
+        return self.loop.create_task(_read_lines())
 
-    def get_next_line(self) -> Optional[str]:
-        """Tries to get the output of the subprocess within a 60-second time frame.
-
-        You should let this function get called automatically by :meth:`run_until_complete`.
-
-        Returns
-        -------
-        :class:`str`
-            The current lines that were outputted by the subprocess.
-
-        Raises
-        ------
-        InterruptedError
-            The subprocess was forcefully killed.
-        TimeoutError
-            The subprocess did not output anything in the last 60 seconds.
-        """
-        start = time.perf_counter()
-        while self.queue.empty():
-            if self.force_kill:
-                raise InterruptedError("Subprocess has been killed")
-            if time.perf_counter() - start > 60:
-                raise TimeoutError("No output in the last 60 seconds")
-        content: List[str] = []
-        while not self.queue.empty():
-            item = self.queue.get()
-            content.append(item)
-        if self.subprocess.poll() is not None:
-            #  There is a change that the current working directory
-            #  got eaten because of stdin, so we have to make sure
-            #  that we output the prompt and keep our cwd.
-            #  NOTE: For now, this will fail if stdout does
-            #  not include any spaces after stdin's prompt
-            maybe_cwd = content.pop()
-            if len(maybe_cwd.split()) > 1:
-                #  We're either in a folder that contains spaces,
-                #  or we have been eaten by stdin's prompt
-                actual_cwd = self._determine_cwd(maybe_cwd)
-                if actual_cwd:
-                    self.__session.cwd = actual_cwd
-                    if maybe_cwd.endswith(actual_cwd):
-                        maybe_cwd = maybe_cwd[: -len(actual_cwd)]
-                    content.append(maybe_cwd.strip())
-            else:
-                self.__session.cwd = maybe_cwd
-        return "\n".join(content).strip().strip("\n")
-
-    @property
-    def is_alive(self) -> bool:
-        """:class:`bool`
-        Whether the current process is active or has pending output to get formatted.
-        """
-        return self.subprocess.poll() is None or not self.queue.empty()
-
-    def _determine_cwd(self, maybe_cwd: str, /) -> Optional[str]:
-        cwd = ""
-        for maybe_path in reversed(maybe_cwd.split()):
-            cwd = (maybe_path + " " + cwd).strip()
-            if pathlib.Path(cwd).exists():
-                return cwd
-        return None
-
-
-class ShellSession:
-    """A system shell session.
-
-    To create a process, you must call an instance of this class with the command that you want to execute.
-    This will return a :class:`Process` object which you can use inside a context manager to handle the subprocess.
-    It is recommended that you always use the process class inside a context manager so that it can be properly handled.
-
-    Attributes
-    ----------
-    cwd: :class:`str`
-        The current working directory of this session. Defaults to the current working directory of the program.
-    paginator: Optional[:class:`Paginator`]
-        The current paginator instance that is being used for this session, if any.
-
-    Notes
-    -----
-    Terminated sessions should not and cannot be reinitialized. If you try to reinitialize it, :class:`ConnectionError`
-    will be raised.
-
-    Examples
-    --------
-    .. codeblock:: python3
-        shell = ShellSession()
-        with shell("echo 'Hello World!'") as process:
-            result = await process.run_until_complete()
-        print(result)  # Hello World!
-
-        with shell("pwd") as process:
-            result = await process.run_until_complete()
-        print(result)  # If on a unix system, it will print your current working directory.
-
-        process = shell("cd Desktop")
-        with process:
-            result = await process.run_until_complete()
-        print(result)  # Changes your current working directory to Desktop.
-
-        process = shell("pwd")
-        result = await process.run_until_complete()  # I do not recommend doing this!
-        print(result)  # If on a unix system, it will print Desktop as your current working directory.
-    """
-
-    __slots__ = ("__terminate", "_previous_processes", "cwd", "paginator")
-
-    def __init__(self) -> None:
-        self.cwd: str = os.getcwd()
-        self.paginator: Optional[Paginator] = None
-        self._previous_processes: List[str] = []
-        self.__terminate: bool = False
-
-    def __repr__(self) -> str:
-        return (
-            f"<ShellSession "
-            f"cwd={self.cwd!r} "
-            f"prefix={self.prefix!r} "
-            f"highlight={self.highlight!r} "
-            f"interface={self.interface!r} "
-            f"terminated={self.terminated}>"
-        )
-
-    @property
-    def terminated(self) -> bool:
-        """:class:`bool`
-        Whether this session has been terminated.
-        """
-        return self.__terminate
-
-    @terminated.setter
-    def terminated(self, value: bool) -> None:
-        if self.__terminate and not value:
-            raise ConnectionError("Cannot restart a shell session")
-        self.__terminate = True
-
-    def __call__(self, script: str) -> Process:
-        """Creates a new subprocess and returns it.
-
-        This is the equivalent of executing a command in the system's shell.
+    @classmethod
+    async def invoke(
+        cls, arguments: tuple[str, ...], *, loop: asyncio.AbstractEventLoop | None = None, **extra: Any
+    ) -> Self:
+        """Start a process with command-line arguments.
 
         Parameters
         ----------
-        script: :class:`str`
-            The command that should be executed in the subprocess.
+        arguments: tuple[:class:`str`, ...]
+            Arguments appended to the configured shell program.
+        loop: Optional[:class:`asyncio.AbstractEventLoop`]
+            Event loop used for stream tasks.
+        **extra: :class:`typing.Any`
+            Keyword arguments passed to the subprocess.
 
         Returns
         -------
         :class:`Process`
-            The process that wraps the executed command.
+            The running process wrapper.
+        """
+        proc = await asyncio.create_subprocess_exec(
+            *cls.program, *arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE, **extra
+        )
+        return cls(proc, loop=loop)
+
+    @classmethod
+    async def create_session(cls, *, loop: asyncio.AbstractEventLoop | None = None, **extra: Any) -> Self:
+        """Create an interactive shell session.
+
+        Parameters
+        ----------
+        loop: Optional[:class:`asyncio.AbstractEventLoop`]
+            Event loop used for stream tasks.
+        **extra: :class:`typing.Any`
+            Keyword arguments passed to the subprocess.
+
+        Returns
+        -------
+        :class:`Process`
+            The running interactive shell.
+        """
+        proc = await asyncio.create_subprocess_exec(
+            cls.program[0], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE, **extra
+        )
+        return cls(proc, loop=loop)
+
+    def is_alive(self) -> bool:
+        """Whether the process is still running."""
+        return self._proc.returncode is None
+
+    def is_writable(self) -> bool:
+        """Whether the process accepts stdin data."""
+        return True
+
+    def is_stopped(self) -> bool:
+        """Whether the process is suspended."""
+        return self.__stopped
+
+    async def wait(self) -> int:
+        """Wait for the process to exit.
+
+        Returns
+        -------
+        :class:`int`
+            The process return code.
+        """
+        return await self._proc.wait()
+
+    async def wait_until_complete(self) -> int:
+        """Wait for exit and for queued output to be consumed.
+
+        Returns
+        -------
+        :class:`int`
+            The process return code.
+        """
+        code = await self.wait()
+        await self._stream.join()
+        return code
+
+    async def write(self, content: str, /, *, end: str = "\n") -> None:
+        """Write text to the process stdin.
+
+        Parameters
+        ----------
+        content: :class:`str`
+            Text to write.
+        end: :class:`str`
+            Text appended after the content.
 
         Raises
         ------
-        ConnectionRefusedError
-            The current session has already been terminated.
+        :class:`BrokenPipeError`
+            Raised when the process has no writable stdin.
         """
-        if self.terminated:
-            raise ConnectionRefusedError("Shell has been terminated. Initiate another shell session")
-        if script.endswith(";"):
-            script = script[:-1]
-        return Process(self, self.cwd, script)
+        if not self.is_alive():
+            return
+        proc = self._proc
+        stdin = proc.stdin
+        if stdin is None:
+            raise BrokenPipeError("process has no stdin to write to")
+        stdin.write((content + end).encode())
+        await stdin.drain()
 
-    def add_line(self, line: str) -> str:
-        """Appends a new line to the current session's interface.
+    async def cancel(self, *, kill_after: float | None = None) -> None:
+        """Terminate the process, optionally force-killing it after a timeout.
 
         Parameters
         ----------
-        line: :class:`str`
-            The line that should get added to the interface.
-
-        Returns
-        -------
-        :class:`str`
-            The full formatted message.
+        kill_after: Optional[:class:`float`]
+            Seconds to wait before force-killing the process.
         """
-        self._previous_processes.append(line)
-        if self.paginator is not None:
-            return line.replace("`", "`\u200b")
-        return (f"```{self.highlight}\n" + "\n".join(self._previous_processes) + "\n").strip("\n") + "```"
+        if not self.is_alive():
+            return
+        self._cancel_tasks()
+        try:
+            self._proc.terminate()
+            if kill_after is not None:
+                try:
+                    await asyncio.wait_for(self.wait(), kill_after)
+                except asyncio.TimeoutError:
+                    self._proc.kill()
+        except ProcessLookupError:
+            pass
 
-    def set_exit_message(self, msg: str, /) -> str:
-        """This is a shorthand to :meth:`add_line` followed by setting :attr:`terminated` to
-        `True`.
+    def _cancel_tasks(self) -> None:
+        if self.__getter and not self.__getter.done():
+            self.__getter.cancel()
+        if self._stdout_task:
+            self._stdout_task.cancel()
+        if self._stderr_task:
+            self._stderr_task.cancel()
 
-        Parameters
-        ----------
-        msg: :class:`str`
-            The last message that should get added to the interface of the current session.
+        while not self._stream.empty():
+            self._stream.get_nowait()
+            self._stream.task_done()
 
-        Returns
-        -------
-        :class:`str`
-            The full formatted message.
-        """
-        self.terminated = True
-        if self.paginator is not None:
-            return msg.replace("`", "`\u200b")
-        return f"```{self.highlight}\n" + "\n".join(self._previous_processes) + f"```\n{msg}"
+    # TODO: maybe proper raw stop/resume implementation for Windows?
 
-    @property
-    def raw(self) -> str:
-        """:class:`str`
-        The full formatted interface message of the current session.
-        """
-        if self.paginator is not None:
-            return ""
-        return f"```{self.highlight}\n" + "\n".join(self._previous_processes) + "```"
+    async def stop(self) -> None:
+        """Suspend the process."""
+        self.__stopped = True
+        if psutil is not None:
+            psutil.Process(self._proc.pid).suspend()
+        elif not WINDOWS:
+            self._proc.send_signal(signal.SIGSTOP)
+        else:
+            self.__stopped = False
 
-    @property
-    def suffix(self) -> str:
-        """:class:`str`
-        Gets the current working directory command depending on the OS.
-        """
-        if WINDOWS:
-            return "; cwd"
-        return "; pwd"
-
-    @property
-    def prefix(self) -> Tuple[str, ...]:
-        """Tuple[:class:`str`, ...]
-        Gets the executable that will be used to process commands.
-        """
-        if POWERSHELL:
-            return ("powershell",)
-        if WINDOWS:
-            return "cmd", "/c"
-        return f"{SHELL}", "-c"
-
-    @property
-    def interface(self) -> str:
-        """:class:`str`
-        The prefix in which each new command should start with in this session's interface.
-        """
-        if POWERSHELL:
-            return "PS >"
-        if WINDOWS:
-            return "cmd >"
-        return "$"
-
-    @property
-    def highlight(self) -> str:
-        """:class:`str`
-        The highlight language that should be used in the codeblock.
-        """
-        if POWERSHELL:
-            return "ps"
-        if WINDOWS:
-            return "cmd"
-        return "console"
+    async def resume(self) -> None:
+        """Resume a suspended process."""
+        if psutil is not None:
+            psutil.Process(self._proc.pid).resume()
+        elif not WINDOWS:
+            self._proc.send_signal(signal.SIGCONT)
+        self.__stopped = False
 
 
-class Execute:
-    """Evaluate and execute Python code.
+class ExprTransformer(ast.NodeTransformer):
+    def visit_Str(self, node: ast.Constant) -> ast.Constant:
+        # silence debug errors
+        return node
 
-    If the last couple of lines are expressions, yields are automatically prepended.
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AsyncFunctionDef:
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.ClassDef:
+        return node
+
+    def visit_Expr(self, node: ast.Expr) -> ast.Expr:
+        return ast.Expr(ast.Yield(ast.NamedExpr(ast.Name("_", ast.Store()), node.value)))
+
+    def visit_Return(self, node: ast.Return) -> ast.Return | tuple[ast.Expr, ast.Return]:
+        if node.value is None:
+            return node
+        return (ast.Expr(ast.Yield(node.value)), ast.Return(None))
+
+
+class PythonExecutor(Task[Any]):
+    """Execute Python source as an asynchronous streaming task.
 
     Parameters
     ----------
-    code: :class:`str`
-        The code that should be evaluated and executed.
-    scope: :class:`Scope`
-        The scope that will get updated once the given code has finished executing.
-    args: Dict[:class:`str`, Any]
-        An additional mapping of values that will be forwarded to the scope of the evaluation.
-
-    Examples
-    --------
-    .. codeblock:: python3
-        code = "for _ in range(3): print(i)"
-        #  Prints 'Hello World' 3 times
-        async for expr in Execute(code, Scope(), {"i": "Hello World"}):
-            print(expr)
-
-        code = "1 + 1" \
-               "2 + 2" \
-               "3 + 3"
-        #  Yields the result of each statement
-        async for expr in Execute(code, Scope(), {}):
-            print(expr)
+    source: :class:`str`
+        Python source code to execute.
+    scope: Optional[dict[:class:`str`, :class:`typing.Any`]]
+        Variables injected into the execution scope.
+    funcname: :class:`str`
+        Name assigned to the generated async function.
     """
 
-    __slots__ = ("args_name", "args_value", "code", "vars", "_executor")
+    def __init__(
+        self, source: str, scope: dict[str, Any] | None = None, *, funcname: str = "_executor_template"
+    ) -> None:
+        scope = scope or {}
 
-    def __init__(self, code: str, scope: Scope, args: Dict[str, Any]) -> None:
-        self.code: str = code
-        self.vars: Scope = scope
-        self.args_name: List[str] = ["_self_variables", *args.keys()]
-        self.args_value: List[Any] = [scope, *args.values()]
-        self._executor: Optional[Callable[..., Union[AsyncGenerator[Any, Any], Coro[Any]]]] = None
+        self.source: str = source
+        self.funcname: str = funcname
 
-    @property
-    def function(self) -> Callable[..., Union[AsyncGenerator[Any, Any], Coro[Any]]]:
-        if self._executor is not None:
-            return self._executor
-        exec(compile(self.wrapper(), "<repl>", "exec"), self.vars.globals, self.vars.locals)
-        self._executor = self.vars["_executor"]
-        return self._executor
+        self.loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
+        self._waiters: list[asyncio.Future[Any]] = []
+
+        parsed = ast.parse(self.source)
+        template = ast.parse(CODE_TEMPLATE.format(self.funcname, ", ".join(scope.keys())))
+
+        function = template.body[0]
+        assert isinstance(function, ast.AsyncFunctionDef)
+        assert isinstance(function.body[-1], ast.Import)
+
+        function.body.extend(parsed.body)
+        ExprTransformer().generic_visit(function)
+        ast.fix_missing_locations(template)
+
+        lcls: dict[str, Any] = {}
+        glbs: dict[str, Any] = {}
+        exec(compile(template, self.filename, "exec"), glbs, lcls)
+
+        executor: Callable[..., Coro[Any] | AsyncGenerator[Any, Any]] = lcls.get(self.funcname) or glbs[self.funcname]
+        self._coro_or_gen: Coro[Any] | AsyncGenerator[Any, Any] = executor(*scope.values())
+
+        self._state: asyncio.Event = asyncio.Event()
+        self._state.set()
 
     @property
     def filename(self) -> str:
-        """:class:`str`
-        The filename that will be used in :meth:`exec`.
-        """
-        return "<repl>"
+        """The synthetic filename used for executed source."""
+        return f"<repl {self.funcname}>"
 
-    async def __aiter__(self) -> AsyncGenerator[Any, Any]:
+    async def __aiter__(self) -> AsyncIterator[Any]:
         try:
-            if inspect.isasyncgenfunction(self.function):
-                async for result in self.function(*self.args_value):
+            if inspect.isasyncgen(self._coro_or_gen):
+                async for result in self._coro_or_gen:
+                    await self._state.wait()
                     yield result
-            else:
-                yield await self.function(*self.args_value)  # type: ignore
-        except BaseException:
-            linecache.cache[self.filename] = (
-                len(self.code),
-                None,
-                [f"{line}\n" for line in self.code.splitlines()],
-                self.filename,
-            )
+            elif inspect.iscoroutine(self._coro_or_gen):  # for the type guard
+                yield await self._coro_or_gen
+        except Exception:
+            linecache.cache[self.filename] = (len(self.source), None, self.source.splitlines(True), self.filename)
             raise
+        finally:
+            for waiter in self._waiters:
+                waiter.set_result(None)
 
-    def wrapper(self) -> ast.Module:
-        code = ast.parse(self.code)
-        template: ast.Module = ast.parse(CODE_TEMPLATE.format(", ".join(self.args_name), int(time.time())))
-        function: ast.AsyncFunctionDef = template.body[-1]  # type: ignore
+    async def cancel(self) -> None:
+        """Closes the internal coroutine or async generator."""
+        if not self.is_alive():
+            for waiter in self._waiters:
+                waiter.set_result(None)
+            return
+        if inspect.isasyncgen(self._coro_or_gen):
+            await self._coro_or_gen.aclose()
+        elif inspect.iscoroutine(self._coro_or_gen):  # for the type guard
+            self._coro_or_gen.close()
 
-        ast_try: ast.Try = function.body[-1]  # type: ignore
-        ast_try.body.extend(code.body)
-        ast.fix_missing_locations(template)
-        ast.NodeTransformer().generic_visit(ast_try)
-        expressions: List[ast.stmt] = ast_try.body
+    async def wait(self) -> None:
+        """Wait until the executor completes."""
+        if not self.is_alive():
+            return
+        fut = self.loop.create_future()
+        self._waiters.append(fut)
+        try:
+            await fut
+        finally:
+            self._waiters.remove(fut)
 
-        for index, expr in enumerate(reversed(expressions), start=1):
-            if not isinstance(expr, ast.Expr):
-                return template
+    async def stop(self) -> None:
+        """Pause an async-generator executor."""
+        if not inspect.isasyncgen(self._coro_or_gen):
+            return  # can't stop a coroutine
+        self._state.set()
 
-            if not isinstance(expr.value, ast.Yield):
-                yield_stmt = ast.Yield(expr.value)
-                ast.copy_location(yield_stmt, expr)
-                yield_expr = ast.Expr(yield_stmt)
-                ast.copy_location(yield_expr, expr)
-                ast_try.body[-index] = yield_expr
-        return template
+    async def resume(self) -> None:
+        """Resume an async-generator executor."""
+        if not inspect.isasyncgen(self._coro_or_gen):
+            return  # can't resume a coroutine
+        self._state.clear()
+
+    async def write(self, content: Any) -> None:
+        raise RuntimeError("not writable")
+
+    def is_stopped(self) -> bool:
+        """Whether generator execution is paused."""
+        return not self._state.is_set()
+
+    def is_writable(self) -> bool:
+        """Whether the executor accepts written input."""
+        return False
+
+    def is_alive(self) -> bool:
+        """Whether the executor coroutine or async generator is active."""
+        if inspect.isasyncgen(self._coro_or_gen):
+            return inspect.getasyncgenstate(self._coro_or_gen) != inspect.AGEN_CLOSED
+        elif inspect.iscoroutine(self._coro_or_gen):  # for the type guard
+            return inspect.getcoroutinestate(self._coro_or_gen) != inspect.CORO_CLOSED
+        raise Exception("should never reach here")

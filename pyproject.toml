@@ -1,20 +1,45 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dev"
+description = "Discord.py extension for bot development."
+requires-python = ">=3.12"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = { file = "LICENSE" }
+authors = [{ name = "Lee-matod" }]
+dynamic = ["dependencies", "version"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+version = { attr = "dev.__version__" }
+
+[tool.setuptools]
+packages = [
+    "dev",
+    "dev.plugins",
+]
+include-package-data = true
+
 [tool.black]
 line-length = 120
 skip-magic-trailing-comma = true
 
 [tool.pyright]
-exclude = ["**/tests/test_*.py", "**/__pycache__", ".venv/"]
-pythonVersion = "3.8"
+pythonVersion = "3.12"
 typeCheckingMode = "strict"
 
-reportImportCycles = false
 reportUnnecessaryIsInstance = false
 reportPrivateUsage = false
-
-reportCallInDefaultInitializer = "warning"
 reportUnnecessaryTypeIgnoreComment = "warning"
+reportUnusedImport = "error"
 
-reportPropertyTypeMismatch = "error"
+include = [
+    "dev",
+    "dev/plugins",
+]
+exclude = ["**/__pycache__"]
 
 [tool.isort]
 profile = "black"

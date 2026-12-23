@@ -4,183 +4,208 @@
 dev.plugins.invoke
 ~~~~~~~~~~~~~~~~~~
 
-Alterable command invocations.
+Inspect and execute alterable commands.
 
 :copyright: Copyright 2022-present Lee (Lee-matod)
 :license: MIT, see LICENSE for more details.
 """
+
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Tuple, Union
+import inspect
+import re
+import time
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord.ext import commands
 
 from dev import root
-from dev.converters import GlobalTextChannelConverter
-from dev.handlers import ExceptionHandler, TimedInfo
-from dev.interactions import SyntheticInteraction, get_app_command, get_parameters
-from dev.utils.functs import generate_ctx, send
-from dev.utils.utils import format_exception
+from dev.handlers import ExceptionProfiler
+from dev.utils import codeblock_wrapper, dummy_ctx, exception_emoji, format_exception
 
 if TYPE_CHECKING:
-    from dev import types
+    from discord.utils import MaybeAwaitableFunc
 
-_DiscordObjects = Union[GlobalTextChannelConverter, discord.Guild, discord.Member, discord.Thread, discord.User]
+    from dev.types import Context
+
+DISCORD_ENTITIES = (
+    discord.abc.GuildChannel
+    | discord.Thread
+    | discord.abc.PrivateChannel
+    | discord.Member
+    | discord.User
+    | discord.Role
+)
 
 
-class RootInvoke(root.Plugin):
-    """Invoke commands with some additional diagnostics and debugging abilities."""
+class EntityConverter(commands.IDConverter[DISCORD_ENTITIES]):
+    MENTION_PATTERN: re.Pattern[str] = re.compile(r"<(?P<entity>(?:@!?)|#|@&)(?P<id>[0-9]{15,20})>$")
+    ID_PATTERN: re.Pattern[str] = re.compile(r"(?P<id>[0-9]{15,20})$")
 
-    @root.command("timeit", parent="dev", require_var_positional=True)
-    async def root_timeit(self, ctx: commands.Context[types.Bot], timeout: Optional[float], *, command_name: str):
-        """Invoke a command and measure how long it takes to finish.
+    async def convert(self, ctx: Context, argument: str) -> DISCORD_ENTITIES:
+        match = re.match(self.ID_PATTERN, argument) or re.match(self.MENTION_PATTERN, argument)
+        if match is not None:
+            obj_id = int(match.group("id"))
+            try:
+                obj_type = match["entity"]
+            except IndexError:
+                obj_type = None
 
-        If a timeout is set and runs out, the command task will be cancelled.
+            result = None
+            if obj_type in {"@", "@!"}:
+                result = await self.convert_user(ctx, obj_id)
+            elif obj_type == "#":
+                result = self.convert_channel(ctx, obj_id)
+            elif obj_type == "@&":
+                result = self.convert_role(ctx, obj_id)
+            else:
+                for converter in self.CONVERTERS:
+                    result = await discord.utils.maybe_coroutine(converter, ctx, obj_id)
+                    if result is None:
+                        break
 
-        Parameters
-        ----------
-        timeout: Optional[:class:`float`]
-            The maximum amount of time that the command is allowed to take to finish.
-        command_name: :class:`str`
-            The name of the command to invoke.
-        """
-        kwargs = {"content": f"{ctx.prefix}{command_name}"}
-        invokable = await self._get_invokable(ctx, command_name, kwargs)
-        if invokable is None:
-            return await send(ctx, f"Command `{command_name}` not found.")
+            if result is not None:
+                return result
 
-        timeit = TimedInfo(timeout=timeout)
-        cancelled = False
+        raise commands.BadArgument(argument)
 
-        async def start():
-            with timeit:
-                await self._execute_invokable(*invokable)
-            if not cancelled:
-                await send(ctx, f"Command finished in {timeit.duration:.3f}s ({timeit}).", forced=True)
+    @staticmethod
+    async def convert_user(ctx: Context, user_id: int) -> discord.User | discord.Member | None:
+        result = ctx.bot.get_user(user_id) or discord.utils.get(ctx.message.mentions, id=user_id)
+        if result is None:
+            try:
+                result = await ctx.bot.fetch_user(user_id)
+            except discord.HTTPException:
+                return None  # safe to assume the user simply does not exist to us
+        if ctx.guild is None or isinstance(result, discord.Member):
+            return result
+        # cowardly try to upgrade to a member if possible before we return
+        return ctx.guild.get_member(user_id) or result
 
-        async def cancel():
-            nonlocal cancelled
-            if timeit.end is None:
-                await ctx.message.reply("Command timed out.", mention_author=False)
-                task.cancel()
-                cancelled = True
+    @staticmethod
+    def convert_channel(
+        ctx: Context, channel_id: int
+    ) -> discord.abc.GuildChannel | discord.Thread | discord.abc.PrivateChannel | None:
+        result = None
+        if ctx.guild is not None:
+            result = ctx.guild.get_channel_or_thread(channel_id)
+        return result or ctx.bot.get_channel(channel_id)
 
-        task = self.bot.loop.create_task(start())
-        if timeout is not None:
-            await timeit.wait_for(cancel())
+    @staticmethod
+    def convert_role(ctx: Context, role_id: int) -> discord.Role | None:
+        if ctx.guild is None:
+            return None
+        return ctx.guild.get_role(role_id)
 
-    @root.command("repeat", parent="dev", aliases=["repeat!"], require_var_positional=True)
-    async def root_repeat(self, ctx: commands.Context[types.Bot], amount: int, *, command_name: str):
-        """Repeatedly call a command a given amount of times.
+    CONVERTERS: tuple[MaybeAwaitableFunc[[Context, int], Any | None], ...] = (
+        convert_user,
+        convert_channel,
+        convert_role,
+    )
 
-        Checks can be optionally bypassed by using `dev repeat!`.
 
-        Parameters
-        ----------
-        amount: :class:`int`
-            The amount of times the command should be invoked.
-        command_name: :class:`str`
-            The name of the command to invoke.
-        """
-        kwargs = {"content": f"{ctx.prefix}{command_name}"}
-        assert ctx.invoked_with is not None
-        for _ in range(amount):
-            invokable = await self._get_invokable(ctx, command_name, kwargs)
-            if invokable is None:
-                return await send(ctx, f"Command `{command_name}` not found.")
-            args = (*invokable, "reinvoke" if ctx.invoked_with.endswith("!") else "invoke")
-            await self._execute_invokable(*args)
+class InvokePlugin(root.Plugin):
+    """Invoke commands with custom context or inspect their execution."""
 
-    @root.command("debug", parent="dev", aliases=["dbg"], require_var_positional=True)
-    async def root_debug(self, ctx: commands.Context[types.Bot], *, command_name: str):
-        """Catch any errors when executing a command and send the traceback.
+    @root.component("execute", parent="dev", aliases=("exec", "execute!", "exec!"))
+    async def root_execute(self, ctx: Context, attrs: commands.Greedy[EntityConverter], *, parse: str):
+        """Invoke a command with optional author, channel, and role overrides.
 
-        Parameters
-        ----------
-        command_name: :class:`str`
-            The name of the command to invoke.
-        """
-        kwargs = {"content": f"{ctx.prefix}{command_name}"}
-        invokable = await self._get_invokable(ctx, command_name, kwargs)
-        if invokable is None:
-            return await send(ctx, f"Command `{command_name}` not found.")
-        handler: ExceptionHandler[Literal[True]] = ExceptionHandler(ctx.message, debug=True)
-        async with handler as tracebacks:
-            await self._execute_invokable(*invokable)
-        if tracebacks:
-            await send(ctx, "\n".join(f"```py\n{format_exception(*exc)}\n```" for exc in tracebacks))
-
-    @root.command("execute", parent="dev", aliases=["exec", "execute!", "exec!"], require_var_positional=True)
-    async def root_execute(
-        self, ctx: commands.Context[types.Bot], attrs: commands.Greedy[_DiscordObjects], *, command_name: str
-    ):
-        """Execute a command in a custom environment.
-
-        Supported additional attributes are Member, Guild, TextChannel, and Thread.
-        Command checks can be optionally disabled by using `dev exec!|execute!` instead.
-
-        Application command invocation is also supported. Prefix the command name with a forward slash to invoke it.
+        Invoking the command by appending an exclamation mark skips checks and cooldowns.
 
         Parameters
         ----------
-        attrs: List[Union[:class:`discord.Guild`, :class:`discord.Member`, :class:`discord.TextChannel`, :class:`discord.Thread`, :class:`discord.User`]]
-            Custom attributes that will be overriden when invoking the command.
-        command_name: :class:`str`
-            The name of the command to invoke.
+        attrs:
+            Entities to use as author, channel, or roles.
+        parse: :class:`str`
+            The command and its arguments.
         """
-        kwargs: Dict[str, Any] = {"content": f"{ctx.prefix}{command_name}"}
+        kwargs: dict[str, Any] = {"content": f"{ctx.prefix}{parse}"}
+        roles: list[discord.Role] = []
         for attr in attrs:
-            if isinstance(attr, (discord.User, discord.Member)):
+            if isinstance(attr, discord.Role):
+                roles.append(attr)
+            elif isinstance(attr, (discord.User, discord.Member)):
                 kwargs["author"] = attr
-            elif isinstance(attr, discord.Guild):
-                kwargs["guild"] = attr
             elif isinstance(attr, (discord.TextChannel, discord.Thread)):
                 kwargs["channel"] = attr
-        #  Try to upgrade to a Member using the given guild
-        guild: Optional[discord.Guild] = kwargs.get("guild")
-        author: Optional[discord.User] = kwargs.get("author")
+        guild = kwargs.get("guild")
+        author = kwargs.get("author")
         if guild is not None and author is not None:
             kwargs["author"] = guild.get_member(author.id) or author
         elif guild is None and author is not None and ctx.guild is not None:
             kwargs["author"] = ctx.guild.get_member(author.id) or author
 
-        assert ctx.invoked_with is not None
-        invokable = await self._get_invokable(ctx, command_name, kwargs)
-        if invokable is None:
-            return await send(ctx, f"Command `{command_name}` not found.")
-        args = *invokable, "reinvoke" if ctx.invoked_with.endswith("!") else "invoke"
-        await self._execute_invokable(*args)
+        context = await dummy_ctx(ctx, roles=roles, **kwargs)
+        if context.command is None:
+            return f"Command `{context.invoked_with}` not found."
+        if ctx.invoked_with and ctx.invoked_with.endswith("!"):
+            await context.command.reinvoke(context)
+        else:
+            await context.command.invoke(context)
 
-    async def _execute_invokable(
-        self,
-        command: Union[SyntheticInteraction[types.Bot], types.Command],
-        ctx: commands.Context[types.Bot],
-        action: Literal["invoke", "reinvoke"] = "invoke",
-    ) -> None:
-        await getattr(command, action)(ctx)
+    @root.component("debug", parent="dev", aliases=("dbg",))
+    async def root_debug(self, ctx: Context, *, parse: str):
+        """Run a command, report its execution time, and captured exceptions.
 
-    async def _get_invokable(
-        self, ctx: commands.Context[types.Bot], content: str, kwargs: Dict[str, Any]
-    ) -> Optional[Tuple[Union[SyntheticInteraction[types.Bot], types.Command], commands.Context[types.Bot]]]:
-        if content.startswith("/"):
-            command_name = content[1:].split("\n")[0]
-            global_command = get_app_command(
-                command_name, self.bot.tree.get_commands(type=discord.AppCommandType.chat_input)
-            )
-            local_command = get_app_command(
-                command_name,
-                self.bot.tree.get_commands(guild=ctx.guild, type=discord.AppCommandType.chat_input)
-                if ctx.guild is not None
-                else [],
-            )
-            # Prefer local commands over global commands
-            app_command = local_command or global_command
-            if app_command is None:
-                return
-            kwargs["content"] = kwargs["content"].removeprefix(ctx.prefix)
-            context = await generate_ctx(ctx, **kwargs)
-            return SyntheticInteraction(context, app_command, await get_parameters(context, app_command)), context
-        context = await generate_ctx(ctx, **kwargs)
-        if context.command is not None:
-            return context.command, context
+        Parameters
+        ----------
+        parse: :class:`str`
+            The command and its arguments.
+        """
+        kwargs: dict[str, Any] = {"content": f"{ctx.prefix}{parse}"}
+        context = await dummy_ctx(ctx, **kwargs)
+        if context.command is None:
+            yield f"Command `{context.invoked_with}` not found."
+            return
+
+        hierarchy = self._resolve_potential_commands(context)
+        srclist = [inspect.getsourcefile(inspect.unwrap(cmd.callback)) for cmd in hierarchy]
+
+        start = 0
+        end = 0
+        consumer = ExceptionProfiler([src for src in srclist if src])
+        profiler_available = consumer.is_profiler_available()
+        if not profiler_available:
+            yield "Profiling is not currently available. Not all exceptions may be inspected."
+        with consumer:
+            start = time.perf_counter()
+            await context.command.invoke(context)
+            end = time.perf_counter()
+
+        if not consumer.exceptions:
+            yield discord.PartialEmoji.from_str("\N{BALLOT BOX WITH CHECK}")
+            yield f"Command `{context.command.qualified_name}` took {end - start:.2f}ms to complete."
+            return
+
+        if consumer.exception is not None:
+            # react to the most recent exception
+            etype, exc, tb = consumer.exception
+            if exc is not None:
+                yield discord.PartialEmoji.from_str(exception_emoji(exc))
+            if not profiler_available:
+                consumer.exceptions.append((etype, exc, tb))
+
+        for etype, exc, tb in consumer.exceptions:
+            fmt = format_exception(etype, exc, tb)
+            if self.bot.http.token:
+                fmt = fmt.replace(self.bot.http.token, "[token]")
+            yield codeblock_wrapper(fmt, "py")
+
+    def _resolve_potential_commands(self, ctx: Context) -> list[commands.Command[Any, ..., Any]]:
+        if not ctx.valid or ctx.command is None:
+            return []
+
+        command = ctx.command
+        resolved = [command]
+
+        remaining = ctx.view.buffer[ctx.view.index :].strip().split()
+        while isinstance(command, commands.Group) and remaining:
+            name = remaining.pop(0)
+            subcommand = command.all_commands.get(name)
+            if subcommand is None:
+                break
+            command = subcommand
+            resolved.append(command)
+        return resolved
