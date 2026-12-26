@@ -14,7 +14,11 @@
       pkgs = import nixpkgs {
         inherit system;
       };
-      python = pkgs.python312;
+      python = pkgs.python312.override {
+        packageOverrides = final: prev: {
+          discord-py = final.discordpy;
+        };
+      };
 
       versionFile = builtins.readFile ./spike/__init__.py;
       version = builtins.head (
